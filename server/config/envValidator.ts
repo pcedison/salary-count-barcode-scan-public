@@ -9,6 +9,7 @@ import {
   isSalaryEmailTransportConfigured,
 } from './salaryAutomation';
 import { isHashedPin } from '../utils/adminPinAuth';
+import { getSalaryAutomationCronSecret } from '../utils/cronAuth';
 import { createLogger } from '../utils/logger';
 
 const log = createLogger('env');
@@ -97,8 +98,13 @@ export function validateEnv(): ValidatedEnv {
     throw new Error('Cloud Run requires APP_DEPLOYMENT_MODE=cloudrun; ephemeral defaults are not allowed');
   }
   if (validated.APP_DEPLOYMENT_MODE === 'cloudrun') {
-    if (!isProduction || validated.APP_BACKGROUND_SERVICES !== 'disabled' || validated.SALARY_AUTOMATION_ENABLED !== 'false') {
-      throw new Error('Cloud Run requires production mode, APP_BACKGROUND_SERVICES=disabled and SALARY_AUTOMATION_ENABLED=false until worker ownership is implemented');
+    // 月結的唯一執行者是外部排程（Cloud Scheduler → POST /api/salary-automation/cron-tick）：
+    // 程式內計時器在 Cloud Run 模式一律關閉，所以只有設了有效 cron 密鑰時才准開月結。
+    const cronOwnsPayroll =
+      validated.SALARY_AUTOMATION_ENABLED === 'true' && Boolean(getSalaryAutomationCronSecret(process.env));
+    const payrollOwnershipOk = validated.SALARY_AUTOMATION_ENABLED === 'false' || cronOwnsPayroll;
+    if (!isProduction || validated.APP_BACKGROUND_SERVICES !== 'disabled' || !payrollOwnershipOk) {
+      throw new Error('Cloud Run requires production mode, APP_BACKGROUND_SERVICES=disabled, and either SALARY_AUTOMATION_ENABLED=false or SALARY_AUTOMATION_ENABLED=true with a SALARY_AUTOMATION_CRON_SECRET of at least 32 characters (worker ownership belongs to the external scheduler)');
     }
     let origin: URL;
     try { origin = new URL(validated.APP_PUBLIC_ORIGIN || ''); }

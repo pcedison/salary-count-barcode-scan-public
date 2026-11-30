@@ -24,6 +24,16 @@ describe('Cloud Run execution policy', () => {
     vi.stubEnv('APP_BACKGROUND_SERVICES', value); expect(() => validateEnv()).toThrow(/worker ownership/);
     expect(areBackgroundServicesEnabled()).toBe(false);
   });
+  it('allows payroll only when the external scheduler owns it through a cron secret', () => {
+    vi.stubEnv('SALARY_AUTOMATION_ENABLED', 'true'); vi.stubEnv('SALARY_AUTOMATION_EMAIL_TO', 'payroll@example.test');
+    vi.stubEnv('SALARY_AUTOMATION_CRON_SECRET', undefined); expect(() => validateEnv()).toThrow(/worker ownership/);
+    vi.stubEnv('SALARY_AUTOMATION_CRON_SECRET', 'too-short'); expect(() => validateEnv()).toThrow(/worker ownership/);
+    vi.stubEnv('SALARY_AUTOMATION_CRON_SECRET', 'synthetic-cron-configuration-only-000000');
+    vi.stubEnv('SMTP_HOST', 'smtp.example.test'); vi.stubEnv('SMTP_FROM', 'payroll@example.test'); vi.stubEnv('RESEND_API_KEY', undefined);
+    expect(validateEnv().SALARY_AUTOMATION_ENABLED).toBe('true');
+    expect(areBackgroundServicesEnabled()).toBe(false);
+    vi.stubEnv('SALARY_AUTOMATION_ENABLED', undefined); expect(() => validateEnv()).toThrow(/worker ownership/);
+  });
   it('rejects legacy standby URL overrides and unverified database TLS', () => {
     vi.stubEnv('ALLOWED_ORIGINS', 'https://old-standby.example.test'); expect(() => validateEnv()).toThrow(/must match/);
     vi.stubEnv('ALLOWED_ORIGINS', 'https://attendance.example.test'); vi.stubEnv('LINE_LOGIN_CALLBACK_URL', 'https://old-standby.example.test/api/line/callback');
