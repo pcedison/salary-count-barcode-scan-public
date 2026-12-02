@@ -142,6 +142,7 @@ export interface IStorage {
   getTemporaryAttendanceById(id: number): Promise<TemporaryAttendance | undefined>;
   getTemporaryAttendanceByDate(date: string): Promise<TemporaryAttendance[]>; // 查詢特定日期的所有考勤記錄
   getTemporaryAttendanceByEmployeeAndDate(employeeId: number, date: string): Promise<TemporaryAttendance[]>; // 查詢特定員工特定日期的考勤記錄
+  getTemporaryAttendanceByLineUserAndDate(lineUserId: string, date: string): Promise<TemporaryAttendance[]>; // 依 LINE 帳號查當天考勤（打卡時與員工查詢同時進行）
   getTemporaryAttendanceByEmployeeAndMonth(employeeId: number, year: number, month: number): Promise<TemporaryAttendance[]>;
   getTemporaryAttendanceByMonth(year: number, month: number): Promise<TemporaryAttendance[]>;
   upsertTemporaryAttendanceScan(input: AttendanceScanUpsertInput): Promise<AttendanceScanUpsertResult>;
@@ -615,6 +616,30 @@ export class DatabaseStorage implements IStorage {
   }
 
   // ── LINE binding methods ──────────────────────────────────────────────────
+
+  /**
+   * Today's attendance rows for whichever employee this LINE account is bound
+   * to, in one query, so LINE clock-in can read them at the same time as the
+   * employee row instead of waiting for the employee id. The caller must still
+   * check the employee and keep only rows carrying that employee's id.
+   */
+  async getTemporaryAttendanceByLineUserAndDate(lineUserId: string, date: string): Promise<TemporaryAttendance[]> {
+    const slashDate = normalizeDateToSlash(date);
+    const dashDate = normalizeDateToDash(date);
+    const boundEmployee = db
+      .select({ id: employees.id })
+      .from(employees)
+      .where(and(eq(employees.lineUserId, lineUserId), isNull(employees.deletedAt)));
+    return db
+      .select()
+      .from(temporaryAttendance)
+      .where(
+        and(
+          inArray(temporaryAttendance.employeeId, boundEmployee),
+          or(eq(temporaryAttendance.date, slashDate), eq(temporaryAttendance.date, dashDate))
+        )
+      );
+  }
 
   async getEmployeeByLineUserId(lineUserId: string): Promise<Employee | undefined> {
     const [employee] = await db

@@ -53,34 +53,3 @@ export function prefetchHolidayCalendar(dateKey: string): HolidayCalendar {
     }
   };
 }
-
-/**
- * LINE user id → employee id, remembered after a successful lookup so the next
- * clock-in can read today's attendance rows while the employee row is still
- * being fetched. The cached id is only a hint: the route uses the rows only
- * when the fresh employee lookup returns the same id and an active employee.
- */
-const EMPLOYEE_ID_CACHE_LIMIT = 500;
-const employeeIdByLineUser = new Map<string, number>();
-
-export function getCachedEmployeeId(lineUserId: string): number | undefined {
-  return employeeIdByLineUser.get(lineUserId);
-}
-
-export function rememberEmployeeId(lineUserId: string, employeeId: number): void {
-  if (employeeIdByLineUser.get(lineUserId) === employeeId) return;
-  if (employeeIdByLineUser.size >= EMPLOYEE_ID_CACHE_LIMIT) {
-    const oldest = employeeIdByLineUser.keys().next().value;
-    if (oldest !== undefined) employeeIdByLineUser.delete(oldest);
-  }
-  employeeIdByLineUser.set(lineUserId, employeeId);
-}
-
-export function forgetCachedEmployeeId(lineUserId: string): void {
-  employeeIdByLineUser.delete(lineUserId);
-}
-
-/** For tests. */
-export function resetClockInPrefetchCache(): void {
-  employeeIdByLineUser.clear();
-}

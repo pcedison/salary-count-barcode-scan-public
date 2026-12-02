@@ -102,7 +102,7 @@ async function createAuthTestServer() {
 function cookieFrom(response: Response): string {
   // A login also sets the remember-this-phone cookie; tests follow the session cookie.
   const cookies = response.headers.getSetCookie();
-  const cookie = cookies.find((value) => !value.startsWith('line_rmb=')) ?? cookies[0];
+  const cookie = cookies.find((value) => !value.startsWith('line_rmb')) ?? cookies[0];
   expect(cookie).toBeTruthy();
   return cookie!.split(';')[0];
 }
@@ -239,6 +239,9 @@ describe('line auth routes integration', () => {
       expect(remember).toMatch(/Max-Age=7776000/);
       expect(remember).toMatch(/HttpOnly/);
       expect(remember).toMatch(/SameSite=Lax/);
+      const hint = result.response.headers.getSetCookie().find((c) => c.startsWith('line_rmb_hint='));
+      expect(hint).toMatch(/^line_rmb_hint=1;/);
+      expect(hint).not.toMatch(/HttpOnly/);
     } finally { await server.close(); }
   });
 

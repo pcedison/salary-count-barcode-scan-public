@@ -16,6 +16,8 @@ import type { Request, Response } from 'express';
  */
 
 export const LINE_REMEMBER_COOKIE = 'line_rmb';
+/** Readable by the page, holds no identity: it only tells the page a direct clock-in is worth trying. */
+export const LINE_REMEMBER_HINT_COOKIE = 'line_rmb_hint';
 const DEFAULT_REMEMBER_DAYS = 90;
 const MAX_REMEMBER_DAYS = 365;
 
@@ -148,10 +150,18 @@ export function rememberLineUser(
     sameSite: 'lax',
     maxAge
   });
+  res.cookie(LINE_REMEMBER_HINT_COOKIE, '1', {
+    path: '/',
+    secure: isSecureCookie(),
+    httpOnly: false,
+    sameSite: 'lax',
+    maxAge
+  });
 }
 
 export function forgetLineUser(res: Response): void {
   res.clearCookie(LINE_REMEMBER_COOKIE, { path: '/', secure: isSecureCookie(), httpOnly: true, sameSite: 'lax' });
+  res.clearCookie(LINE_REMEMBER_HINT_COOKIE, { path: '/', secure: isSecureCookie(), sameSite: 'lax' });
 }
 
 /**

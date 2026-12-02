@@ -14,14 +14,7 @@ import {
   shouldMarkClockInAsWorked
 } from '../../services/workedHolidayAttendance';
 import { log, requireLineSession, ensureConfigured, assertAuthorizedLineUser } from './shared';
-import {
-  forgetCachedEmployeeId,
-  getCachedEmployeeId,
-  prefetchHolidayCalendar,
-  rememberEmployeeId,
-  settle,
-  unwrap
-} from './clockin-prefetch';
+import { prefetchHolidayCalendar, settle, unwrap } from './clockin-prefetch';
 
 export function registerLineClockInRoutes(app: Express): void {
   app.post('/api/line/clock-in', lineClockInLimiter, async (req, res) => {
@@ -45,20 +38,17 @@ export function registerLineClockInRoutes(app: Express): void {
       }
       const { dateKey, time, timestamp } = getTaiwanDateTimeParts(clockBase);
 
-      // Each database round trip costs tens of milliseconds, so independent
-      // reads start together: the employee lookup, the holiday calendar a new
-      // clock-in may need, and (when this LINE user's employee id is already
-      // known) today's attendance rows. Nothing is written until the employee
-      // has been checked.
+      // Each database query costs tens of milliseconds, so the three reads a
+      // clock-in needs start together: the employee, today's attendance rows
+      // for this LINE account, and the holiday calendar a new clock-in may
+      // need. Nothing is written until the employee has been checked.
       const holidayPrefetch = prefetchHolidayCalendar(dateKey);
-      const cachedEmployeeId = getCachedEmployeeId(lineSession.lineUserId);
-      const speculativeRecords = cachedEmployeeId === undefined
-        ? undefined
-        : settle(storage.getTemporaryAttendanceByEmployeeAndDate(cachedEmployeeId, dateKey));
+      const recordsPrefetch = settle(
+        storage.getTemporaryAttendanceByLineUserAndDate(lineSession.lineUserId, dateKey)
+      );
 
       const employee = await storage.getEmployeeByLineUserId(lineSession.lineUserId);
       if (!employee) {
-        forgetCachedEmployeeId(lineSession.lineUserId);
         return res.status(404).json({
           success: false,
           code: 'LINE_EMPLOYEE_NOT_BOUND',
@@ -66,18 +56,14 @@ export function registerLineClockInRoutes(app: Express): void {
         });
       }
       if (!employee.active) {
-        forgetCachedEmployeeId(lineSession.lineUserId);
         return res.status(403).json({
           success: false,
           code: 'EMPLOYEE_INACTIVE',
           error: 'Inactive employees cannot clock in with LINE.'
         });
       }
-      rememberEmployeeId(lineSession.lineUserId, employee.id);
 
-      const todayRecords = speculativeRecords && cachedEmployeeId === employee.id
-        ? await unwrap(speculativeRecords)
-        : await storage.getTemporaryAttendanceByEmployeeAndDate(employee.id, dateKey);
+      const todayRecords = (await unwrap(recordsPrefetch)).filter((record) => record.employeeId === employee.id);
       const normalizedDateKey = normalizeDateToSlash(dateKey);
       const todayFiltered = todayRecords.filter(
         (record) => normalizeDateToSlash(record.date) === normalizedDateKey

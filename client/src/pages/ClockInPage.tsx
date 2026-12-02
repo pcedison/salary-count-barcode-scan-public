@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Loader2, CheckCircle2, XCircle, LogIn, UserCheck } from 'lucide-react';
 import { apiRequest } from '@/lib/queryClient';
+import { hasRememberHint, tryRememberedClockIn } from '@/lib/rememberedClockIn';
 
 type PageState =
   | 'loading'
@@ -27,35 +28,10 @@ interface ClockInResult {
   employeeName: string;
   clockTime: string;
   department?: string;
+  duplicate?: boolean;
 }
 
 const LIFF_ID = import.meta.env.VITE_LIFF_ID;
-
-/**
- * 記住的手機直接打卡。伺服器以簽章 cookie 認出 LINE 帳號，
- * 回 401（沒記住）、404（沒綁定）等都回傳 null，讓頁面走原本流程。
- */
-async function tryRememberedClockIn(clientTimestamp: string): Promise<ClockInResult | null> {
-  try {
-    const res = await fetch('/api/line/clock-in', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ clientTimestamp }),
-      credentials: 'include'
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    if (!data?.success) return null;
-    return {
-      action: data.action,
-      employeeName: data.employeeName,
-      clockTime: data.clockTime,
-      department: data.department
-    };
-  } catch {
-    return null;
-  }
-}
 
 export default function ClockInPage() {
   const [state, setState] = useState<PageState>('loading');
@@ -79,7 +55,8 @@ export default function ClockInPage() {
           action: data.action,
           employeeName: data.employeeName,
           clockTime: data.clockTime,
-          department: data.department
+          department: data.department,
+          duplicate: data.duplicate === true
         });
         setState('success');
       } else {
@@ -113,7 +90,7 @@ export default function ClockInPage() {
       try {
         // 0. 這支手機已記住（90 天內登入過 LINE）：不用登入、不用按鈕，直接打卡。
         //    沒記住、沒綁定或失敗時回到原本流程，不影響原有打卡。
-        if (!LIFF_ID) {
+        if (!LIFF_ID && hasRememberHint()) {
           const quick = await tryRememberedClockIn(scannedAt);
           if (quick) {
             setClockResult(quick);
@@ -374,7 +351,9 @@ export default function ClockInPage() {
             <div className="flex flex-col items-center gap-3 py-4">
               <CheckCircle2 className="h-16 w-16 text-green-500" />
               <p className="text-xl font-bold text-green-700">
-                {clockResult.action === 'clock-in' ? '上班打卡成功！' : '下班打卡成功！'}
+                {clockResult.duplicate
+                  ? (clockResult.action === 'clock-in' ? '剛剛已打過上班卡' : '剛剛已打過下班卡')
+                  : (clockResult.action === 'clock-in' ? '上班打卡成功！' : '下班打卡成功！')}
               </p>
               <div className="text-center space-y-1">
                 <p className="text-gray-700 font-medium">{clockResult.employeeName}</p>

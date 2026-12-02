@@ -3,7 +3,6 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { setupAdminSession } from '../../session';
 import { createJsonTestServer, jsonRequest } from '../../test-utils/http-test-server';
 import { getTaiwanDateTimeParts } from '../scan-helpers';
-import { resetClockInPrefetchCache } from './clockin-prefetch';
 
 const TEST_LINE_SESSION_HEADER = 'x-test-line-session';
 
@@ -21,7 +20,7 @@ const storageMock = vi.hoisted(() => ({
   getEmployeeByLineUserId: vi.fn(async (lineUserId: string) =>
     lineUserId === lineState.lineUserId ? lineState.employee : undefined
   ),
-  getTemporaryAttendanceByEmployeeAndDate: vi.fn(async (): Promise<Array<Record<string, any>>> => []),
+  getTemporaryAttendanceByLineUserAndDate: vi.fn(async (): Promise<Array<Record<string, any>>> => []),
   getAllHolidays: vi.fn(async (): Promise<Array<Record<string, any>>> => []),
   getTaiwanHolidays: vi.fn(async (): Promise<Array<Record<string, any>>> => []),
   updateTemporaryAttendance: vi.fn(async (id: number, patch: Record<string, any>) => ({ id, ...patch })),
@@ -44,7 +43,6 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
-  resetClockInPrefetchCache();
   process.env.NODE_ENV = 'test';
   process.env.LINE_LOGIN_CHANNEL_ID = 'line-channel-id';
   process.env.LINE_LOGIN_CHANNEL_SECRET = 'line-channel-secret';
@@ -171,7 +169,7 @@ describe('line clock-in on a 假日出勤 day', () => {
   });
 
   it('turns the 08:00–17:00 placeholder into the real clock-in instead of adding a second row', async () => {
-    storageMock.getTemporaryAttendanceByEmployeeAndDate.mockResolvedValueOnce([
+    storageMock.getTemporaryAttendanceByLineUserAndDate.mockResolvedValueOnce([
       {
         id: 77,
         employeeId: 9,
@@ -240,7 +238,6 @@ describe('line clock-in routes integration', () => {
         code: 'EMPLOYEE_INACTIVE',
         error: 'Inactive employees cannot clock in with LINE.'
       });
-      expect(storageMock.getTemporaryAttendanceByEmployeeAndDate).not.toHaveBeenCalled();
       expect(storageMock.createTemporaryAttendance).not.toHaveBeenCalled();
       expect(storageMock.updateTemporaryAttendance).not.toHaveBeenCalled();
     } finally {
@@ -339,7 +336,7 @@ describe('remembered phone and repeat scans', () => {
   });
 
   it('does not clock out when the same person scans again within two minutes', async () => {
-    storageMock.getTemporaryAttendanceByEmployeeAndDate.mockResolvedValue([
+    storageMock.getTemporaryAttendanceByLineUserAndDate.mockResolvedValue([
       { id: 77, employeeId: 9, date: '2026/11/26', clockIn: '09:59', clockOut: '' }
     ]);
     const server = await startServer();
@@ -348,14 +345,14 @@ describe('remembered phone and repeat scans', () => {
       expect(result.body).toMatchObject({ success: true, duplicate: true, action: 'clock-in' });
       expect(storageMock.updateTemporaryAttendance).not.toHaveBeenCalled();
     } finally {
-      storageMock.getTemporaryAttendanceByEmployeeAndDate.mockReset();
-      storageMock.getTemporaryAttendanceByEmployeeAndDate.mockImplementation(async () => []);
+      storageMock.getTemporaryAttendanceByLineUserAndDate.mockReset();
+      storageMock.getTemporaryAttendanceByLineUserAndDate.mockImplementation(async () => []);
       await server.close();
     }
   });
 
   it('clocks out normally once the two minutes have passed', async () => {
-    storageMock.getTemporaryAttendanceByEmployeeAndDate.mockResolvedValue([
+    storageMock.getTemporaryAttendanceByLineUserAndDate.mockResolvedValue([
       { id: 77, employeeId: 9, date: '2026/11/26', clockIn: '09:57', clockOut: '' }
     ]);
     const server = await startServer();
@@ -364,8 +361,31 @@ describe('remembered phone and repeat scans', () => {
       expect(result.body).toMatchObject({ success: true, action: 'clock-out' });
       expect(storageMock.updateTemporaryAttendance).toHaveBeenCalledWith(77, { clockOut: '10:00' });
     } finally {
-      storageMock.getTemporaryAttendanceByEmployeeAndDate.mockReset();
-      storageMock.getTemporaryAttendanceByEmployeeAndDate.mockImplementation(async () => []);
+      storageMock.getTemporaryAttendanceByLineUserAndDate.mockReset();
+      storageMock.getTemporaryAttendanceByLineUserAndDate.mockImplementation(async () => []);
+      await server.close();
+    }
+  });
+});
+
+describe('reading today\'s rows by LINE account', () => {
+  beforeEach(() => {
+    lineState.employee = { id: 9, name: '員工', department: '測試部', active: true };
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-26T02:00:00.000Z') });
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it('ignores rows that belong to another employee', async () => {
+    storageMock.getTemporaryAttendanceByLineUserAndDate.mockResolvedValueOnce([
+      { id: 88, employeeId: 10, date: '2026/11/26', clockIn: '08:00', clockOut: '' }
+    ]);
+    const server = await startServer();
+    try {
+      const result = await clockIn(server.baseUrl);
+      expect(result.body).toMatchObject({ success: true, action: 'clock-in' });
+      expect(storageMock.updateTemporaryAttendance).not.toHaveBeenCalled();
+      expect(storageMock.createTemporaryAttendance).toHaveBeenCalledOnce();
+    } finally {
       await server.close();
     }
   });
