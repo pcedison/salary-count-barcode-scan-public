@@ -4,7 +4,6 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Loader2, CheckCircle2, XCircle, LogIn, UserCheck } from 'lucide-react';
 import { apiRequest } from '@/lib/queryClient';
-import liff from '@line/liff';
 
 type PageState =
   | 'loading'
@@ -31,6 +30,32 @@ interface ClockInResult {
 }
 
 const LIFF_ID = import.meta.env.VITE_LIFF_ID;
+
+/**
+ * 記住的手機直接打卡。伺服器以簽章 cookie 認出 LINE 帳號，
+ * 回 401（沒記住）、404（沒綁定）等都回傳 null，讓頁面走原本流程。
+ */
+async function tryRememberedClockIn(clientTimestamp: string): Promise<ClockInResult | null> {
+  try {
+    const res = await fetch('/api/line/clock-in', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientTimestamp }),
+      credentials: 'include'
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data?.success) return null;
+    return {
+      action: data.action,
+      employeeName: data.employeeName,
+      clockTime: data.clockTime,
+      department: data.department
+    };
+  } catch {
+    return null;
+  }
+}
 
 export default function ClockInPage() {
   const [state, setState] = useState<PageState>('loading');
@@ -82,8 +107,21 @@ export default function ClockInPage() {
   }, []);
 
   useEffect(() => {
+    // 掃碼當下的時間，給「記住這支手機」的直接打卡用
+    const scannedAt = new Date().toISOString();
     (async () => {
       try {
+        // 0. 這支手機已記住（90 天內登入過 LINE）：不用登入、不用按鈕，直接打卡。
+        //    沒記住、沒綁定或失敗時回到原本流程，不影響原有打卡。
+        if (!LIFF_ID) {
+          const quick = await tryRememberedClockIn(scannedAt);
+          if (quick) {
+            setClockResult(quick);
+            setState('success');
+            return;
+          }
+        }
+
         // 1. 確認後端 LINE 功能是否啟用
         // 刻意用裸 fetch:LIFF 公開端點,非 2xx 走優雅分支而非拋錯。
         const configRes = await fetch('/api/line/config');
@@ -96,6 +134,8 @@ export default function ClockInPage() {
         // 2. LIFF 流程（掃 QR code 開啟時）
         if (LIFF_ID) {
           try {
+            // LIFF SDK 只有設定了 LIFF ID 才載入，一般掃碼網頁不必下載它
+            const { default: liff } = await import('@line/liff');
             await liff.init({
               liffId: LIFF_ID,
               // Let LIFF handle login when the QR opens in LINE's in-app browser

@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import { isLineConfigured } from '../../services/line.service';
 import { createLogger } from '../../utils/logger';
+import { getRememberedLineUser } from './remember';
 
 export const log = createLogger('line-routes');
 
@@ -33,7 +34,11 @@ export function getAuthorizedLineSession(req: Request): AuthorizedLineSession | 
   }
 
   const lineTemp = req.session?.lineTemp;
-  if (!lineTemp) return null;
+  if (!lineTemp) {
+    const remembered = getRememberedLineUser(req);
+    if (!remembered) return null;
+    return { lineUserId: remembered.lineUserId, lineDisplayName: remembered.lineDisplayName };
+  }
 
   return {
     lineUserId: lineTemp.lineUserId,

@@ -132,6 +132,23 @@ function buildPoolSslConfig(
   }
 }
 
+const SESSION_POOL_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
+
+/**
+ * Requests that never read or write a session: hashed build assets, the static
+ * favicon and the health probes. Skipping express-session for them avoids a
+ * session-store read (and, with rolling cookies, a write) per file.
+ */
+export function isSessionFreePath(requestPath: string): boolean {
+  const lower = requestPath.toLowerCase();
+  return (
+    lower.startsWith('/assets/') ||
+    lower === '/favicon.ico' ||
+    lower === '/live' ||
+    lower === '/ready'
+  );
+}
+
 export const PAYROLL_RESTORE_EPOCH_SID = '__payroll_restore_epoch__';
 const requestRestoreEpochs = new WeakMap<Request, string>();
 
@@ -143,7 +160,18 @@ function createSessionStore() {
   const PgStore = connectPgSimple(session);
   const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
-    ssl: buildPoolSslConfig(process.env.DATABASE_URL)
+    ssl: buildPoolSslConfig(process.env.DATABASE_URL),
+    // pg closes idle clients after 10 s by default, so almost every request
+    // paid a fresh TCP + TLS + auth handshake to the hosted database before it
+    // could read its session. Keep a few warm instead.
+    max: 4,
+    idleTimeoutMillis: SESSION_POOL_IDLE_TIMEOUT_MS,
+    keepAlive: true
+  });
+  // A warm idle client can be dropped by the database or pooler; without a
+  // listener that error would crash the process.
+  pool.on('error', (error) => {
+    log.warn('Idle session-store database client closed', error instanceof Error ? error.message : error);
   });
 
   const store = new PgStore({
@@ -180,14 +208,20 @@ function getScanAccessTimeoutMs(): number {
   return 12 * 60 * 60 * 1000;
 }
 
-export function setupAdminSession(app: Express, options: { readRestoreEpoch?: () => Promise<string> } = {}): void {
+export function setupAdminSession(
+  app: Express,
+  options: {
+    readRestoreEpoch?: () => Promise<string>;
+    /** Requests that need no session at all (e.g. a remembered phone clocking in). */
+    skipSession?: (req: Request) => boolean;
+  } = {}
+): void {
   const sessionPolicy = getAdminSessionPolicy();
   const sessionStore = createSessionStore();
   const readRestoreEpoch = options.readRestoreEpoch ?? sessionStore.readRestoreEpoch;
   app.locals.readAdminRestoreEpoch = readRestoreEpoch;
 
-  app.use(
-    session({
+  const sessionMiddleware = session({
       name: ADMIN_SESSION_COOKIE_NAME,
       secret: resolveSessionSecret(),
       resave: false,
@@ -199,8 +233,11 @@ export function setupAdminSession(app: Express, options: { readRestoreEpoch?: ()
         ...getBaseCookieOptions(),
         maxAge: sessionPolicy.timeoutMs
       }
-    })
-  );
+    });
+  app.use((req, res, next) => {
+    if (isSessionFreePath(req.path) || options.skipSession?.(req)) return next();
+    return sessionMiddleware(req, res, next);
+  });
   app.use(async (req, res, next) => {
     const routePath = req.path.toLowerCase().replace(/\/+$/, '');
     if (!req.session?.adminAuth && routePath !== '/api/verify-admin') return next();

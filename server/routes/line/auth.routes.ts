@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import type { Express, Request } from 'express';
+import type { Express, Request, Response } from 'express';
 
 import { lineSessionLimiter, liffClockInLimiter } from '../../middleware/rateLimiter';
 import { storage } from '../../storage';
@@ -15,9 +15,11 @@ import {
   log, OAUTH_STATE_TTL_MS,
   setNoStore, maskLineUserId, requireLineSession, ensureConfigured, saveSession
 } from './shared';
+import { rememberLineUser } from './remember';
 
 async function establishLineSession(
   req: Request,
+  res: Response,
   profile: { userId: string; displayName: string; pictureUrl?: string }
 ): Promise<void> {
   const adminAuth = req.session.adminAuth;
@@ -42,6 +44,7 @@ async function establishLineSession(
     linePictureUrl: profile.pictureUrl
   };
   await saveSession(req);
+  rememberLineUser(res, profile);
 }
 
 export function registerLineAuthRoutes(app: Express): void {
@@ -87,7 +90,7 @@ export function registerLineAuthRoutes(app: Express): void {
       const tokenData = await exchangeCodeForToken(code);
       const profile = await getLineProfile(tokenData.access_token);
 
-      await establishLineSession(req, profile);
+      await establishLineSession(req, res, profile);
       return res.redirect('/clock-in');
     } catch (err) {
       log.error('LINE callback failed');
@@ -123,7 +126,7 @@ export function registerLineAuthRoutes(app: Express): void {
         });
       }
 
-      await establishLineSession(req, profile);
+      await establishLineSession(req, res, profile);
 
       // Return binding status in the same response to save a second round-trip
       const boundEmployee = await storage.getEmployeeByLineUserId(profile.userId);

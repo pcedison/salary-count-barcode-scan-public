@@ -3,6 +3,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { setupAdminSession } from '../../session';
 import { createJsonTestServer, jsonRequest } from '../../test-utils/http-test-server';
 import { getTaiwanDateTimeParts } from '../scan-helpers';
+import { resetClockInPrefetchCache } from './clockin-prefetch';
 
 const TEST_LINE_SESSION_HEADER = 'x-test-line-session';
 
@@ -43,6 +44,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  resetClockInPrefetchCache();
   process.env.NODE_ENV = 'test';
   process.env.LINE_LOGIN_CHANNEL_ID = 'line-channel-id';
   process.env.LINE_LOGIN_CHANNEL_SECRET = 'line-channel-secret';
@@ -242,6 +244,128 @@ describe('line clock-in routes integration', () => {
       expect(storageMock.createTemporaryAttendance).not.toHaveBeenCalled();
       expect(storageMock.updateTemporaryAttendance).not.toHaveBeenCalled();
     } finally {
+      await server.close();
+    }
+  });
+});
+
+describe('remembered phone and repeat scans', () => {
+  beforeEach(() => {
+    lineState.employee = { id: 9, name: '常客員工', department: '測試部', active: true };
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-26T02:00:00.000Z') });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    delete process.env.LINE_REMEMBER_DAYS;
+  });
+
+  async function rememberedCookie(lineUserId = lineState.lineUserId, expiresAt = Date.now() + 60_000) {
+    const { encodeRememberToken } = await import('./remember');
+    return `line_rmb=${encodeRememberToken({ lineUserId, lineDisplayName: 'Line Tester', expiresAt })}`;
+  }
+
+  async function startFastServer() {
+    const { isRememberedLineFastPath } = await import('./remember');
+    return createJsonTestServer(registerLineClockInRoutes, {
+      setupApp: async (app) => {
+        setupAdminSession(app, { skipSession: isRememberedLineFastPath });
+        app.use((req, _res, next) => {
+          (req as any).__sessionLoaded = Boolean(req.session);
+          next();
+        });
+      }
+    });
+  }
+
+  it('clocks in with only the remember cookie and no session', async () => {
+    const server = await startFastServer();
+    try {
+      const result = await jsonRequest<{ success: boolean; action: string }>(server.baseUrl, '/api/line/clock-in', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: await rememberedCookie() },
+        body: JSON.stringify({})
+      });
+      expect(result.response.status).toBe(200);
+      expect(result.body?.action).toBe('clock-in');
+      expect(result.response.headers.getSetCookie().some((c) => c.startsWith('employee_salary_admin.sid'))).toBe(false);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('refuses a tampered, expired or switched-off remember cookie', async () => {
+    const server = await startFastServer();
+    try {
+      const good = await rememberedCookie();
+      const tampered = good.replace(/.$/, (c) => (c === 'A' ? 'B' : 'A'));
+      const expired = await rememberedCookie(lineState.lineUserId, Date.now() - 1);
+      for (const cookie of [tampered, expired]) {
+        const result = await jsonRequest(server.baseUrl, '/api/line/clock-in', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie },
+          body: JSON.stringify({})
+        });
+        expect(result.response.status).toBe(401);
+      }
+      process.env.LINE_REMEMBER_DAYS = '0';
+      const off = await jsonRequest(server.baseUrl, '/api/line/clock-in', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: good },
+        body: JSON.stringify({})
+      });
+      expect(off.response.status).toBe(401);
+      expect(storageMock.createTemporaryAttendance).not.toHaveBeenCalled();
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('still refuses an inactive employee with a remembered phone', async () => {
+    lineState.employee = { id: 9, name: '離職員工', department: '測試部', active: false };
+    const server = await startFastServer();
+    try {
+      const result = await jsonRequest(server.baseUrl, '/api/line/clock-in', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: await rememberedCookie() },
+        body: JSON.stringify({})
+      });
+      expect(result.response.status).toBe(403);
+      expect(storageMock.createTemporaryAttendance).not.toHaveBeenCalled();
+      expect(storageMock.updateTemporaryAttendance).not.toHaveBeenCalled();
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('does not clock out when the same person scans again within two minutes', async () => {
+    storageMock.getTemporaryAttendanceByEmployeeAndDate.mockResolvedValue([
+      { id: 77, employeeId: 9, date: '2026/11/26', clockIn: '09:59', clockOut: '' }
+    ]);
+    const server = await startServer();
+    try {
+      const result = await clockIn(server.baseUrl);
+      expect(result.body).toMatchObject({ success: true, duplicate: true, action: 'clock-in' });
+      expect(storageMock.updateTemporaryAttendance).not.toHaveBeenCalled();
+    } finally {
+      storageMock.getTemporaryAttendanceByEmployeeAndDate.mockReset();
+      storageMock.getTemporaryAttendanceByEmployeeAndDate.mockImplementation(async () => []);
+      await server.close();
+    }
+  });
+
+  it('clocks out normally once the two minutes have passed', async () => {
+    storageMock.getTemporaryAttendanceByEmployeeAndDate.mockResolvedValue([
+      { id: 77, employeeId: 9, date: '2026/11/26', clockIn: '09:57', clockOut: '' }
+    ]);
+    const server = await startServer();
+    try {
+      const result = await clockIn(server.baseUrl);
+      expect(result.body).toMatchObject({ success: true, action: 'clock-out' });
+      expect(storageMock.updateTemporaryAttendance).toHaveBeenCalledWith(77, { clockOut: '10:00' });
+    } finally {
+      storageMock.getTemporaryAttendanceByEmployeeAndDate.mockReset();
+      storageMock.getTemporaryAttendanceByEmployeeAndDate.mockImplementation(async () => []);
       await server.close();
     }
   });

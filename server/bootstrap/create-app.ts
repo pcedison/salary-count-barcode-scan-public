@@ -5,6 +5,7 @@ import { validateEnv } from '../config/envValidator';
 import { publicApiLimiter } from '../middleware/rateLimiter';
 import { setupSecurity, setupTrustProxy } from '../middleware/security';
 import { setupAdminSession } from '../session';
+import { isRememberedLineFastPath } from '../routes/line/remember';
 import { payrollWritePause } from '../middleware/payrollWritePause';
 import { buildApiRequestLog, getApiRequestLogLevel } from '../utils/httpLogging';
 import { createLogger } from '../utils/logger';
@@ -53,7 +54,7 @@ export function createConfiguredApp(): Express {
 
   setupTrustProxy(app);
   setupSecurity(app);
-  setupAdminSession(app);
+  setupAdminSession(app, { skipSession: isRememberedLineFastPath });
   app.use(payrollWritePause);
 
   app.use('/api', publicApiLimiter);

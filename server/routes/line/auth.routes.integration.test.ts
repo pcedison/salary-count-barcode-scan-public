@@ -100,7 +100,9 @@ async function createAuthTestServer() {
   });
 }
 function cookieFrom(response: Response): string {
-  const cookie = response.headers.get('set-cookie');
+  // A login also sets the remember-this-phone cookie; tests follow the session cookie.
+  const cookies = response.headers.getSetCookie();
+  const cookie = cookies.find((value) => !value.startsWith('line_rmb=')) ?? cookies[0];
   expect(cookie).toBeTruthy();
   return cookie!.split(';')[0];
 }
@@ -224,6 +226,28 @@ describe('line auth routes integration', () => {
       ]);
       expect(serviceMock.exchangeCodeForToken).toHaveBeenCalledOnce();
       expect(serviceMock.getLineProfile).toHaveBeenCalledOnce();
+    } finally { await server.close(); }
+  });
+
+  it('remembers the phone for 90 days after a successful login', async () => {
+    const server = await createAuthTestServer();
+    try {
+      const login = await startLogin(server.baseUrl);
+      const result = await callback(server.baseUrl, login.state, login.cookie);
+      const remember = result.response.headers.getSetCookie().find((c) => c.startsWith('line_rmb='));
+      expect(remember).toBeTruthy();
+      expect(remember).toMatch(/Max-Age=7776000/);
+      expect(remember).toMatch(/HttpOnly/);
+      expect(remember).toMatch(/SameSite=Lax/);
+    } finally { await server.close(); }
+  });
+
+  it('does not remember the phone when a login fails', async () => {
+    const server = await createAuthTestServer();
+    try {
+      const login = await startLogin(server.baseUrl);
+      const result = await callback(server.baseUrl, 'not-the-state', login.cookie);
+      expect(result.response.headers.getSetCookie().some((c) => c.startsWith('line_rmb='))).toBe(false);
     } finally { await server.close(); }
   });
 
