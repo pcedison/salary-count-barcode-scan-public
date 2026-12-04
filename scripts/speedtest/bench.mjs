@@ -16,7 +16,6 @@ const idToken = process.env.ID_TOKEN ?? '';
 const resultsPath = path.join(workDir, 'results.jsonl');
 const statesPath = path.join(workDir, 'states.txt');
 fs.writeFileSync(resultsPath, '');
-fs.writeFileSync(statesPath, '');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => performance.now();

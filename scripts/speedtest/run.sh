@@ -5,7 +5,7 @@
 #   run.sh logs     server-side latency from Cloud Run request logs
 #   run.sh cleanup  back up and delete test rows, delete both services and the test image
 set -euo pipefail
-cmd=${1:?usage: run.sh setup|bench|diag|logs|cleanup}
+cmd=${1:?usage: run.sh setup|bench|diag|reset|logs|cleanup}
 REGION=asia-east1
 LIVE=salary-scan-standby
 OLD=salary-scan-speedtest-old
@@ -62,6 +62,16 @@ diag)
   done
   echo "DIAG DONE"
   ;;
+reset)
+  # back up, then delete the test employees' attendance rows from earlier runs (test rows only)
+  cd "$WORK"
+  ts=$(date -u +%H%M%S)
+  psql "$(cat dburl)" -v ON_ERROR_STOP=1 -q -c "\\copy (SELECT * FROM temporary_attendance WHERE employee_id IN (SELECT id FROM employees WHERE id_number LIKE 'SPEEDTEST-%')) TO 'reset_attendance_$ts.csv' CSV HEADER"
+  echo "backed up $(($(wc -l < reset_attendance_$ts.csv) - 1)) test rows"
+  psql "$(cat dburl)" -v ON_ERROR_STOP=1 -c "DELETE FROM temporary_attendance WHERE employee_id IN (SELECT id FROM employees WHERE id_number LIKE 'SPEEDTEST-%')"
+  mv reset_attendance_$ts.csv "$KEEP/"
+  echo "RESET DONE"
+  ;;
 logs)
   since=$(cat "$WORK/started_at")
   for s in $OLD $NEW; do
@@ -77,6 +87,9 @@ cleanup)
     { echo "DELETE FROM oauth_states WHERE state IN ("; sed "s/'/''/g; s/.*/'&'/" states.txt | paste -sd, -; echo ");"; } > states.sql
     psql "$(cat dburl)" -v ON_ERROR_STOP=1 -q -f states.sql
   fi
+  # login states from runs that were stopped early: random, already expired, unusable
+  since=$(sed 's/T/ /; s/Z$//' started_at)
+  psql "$(cat dburl)" -v ON_ERROR_STOP=1 -c "DELETE FROM oauth_states WHERE created_at >= '$since' AND expires_at < now()"
   psql "$(cat dburl)" -v ON_ERROR_STOP=1 -f cleanup.sql
   mv backup_attendance.csv backup_employees.csv "$KEEP/" 2>/dev/null || true
   for s in $OLD $NEW; do gcloud run services delete "$s" --region "$REGION" --quiet || true; done
