@@ -5,7 +5,7 @@
 #   run.sh logs     server-side latency from Cloud Run request logs
 #   run.sh cleanup  back up and delete test rows, delete both services and the test image
 set -euo pipefail
-cmd=${1:?usage: run.sh setup|bench|diag|reset|logs|cleanup}
+cmd=${1:?usage: run.sh setup|bench|diag|reset|logs|cleanup|finish}
 REGION=asia-east1
 LIVE=salary-scan-standby
 OLD=salary-scan-speedtest-old
@@ -104,8 +104,31 @@ cleanup)
   for s in $OLD $NEW; do gcloud run services delete "$s" --region "$REGION" --quiet || true; done
   gcloud artifacts docker images delete "$(new_image)" --delete-tags --quiet > /dev/null 2>&1 || echo "(test image already gone)"
   rm -rf "$WORK"
-  echo "remaining test services: $(gcloud run services list --region "$REGION" --format='value(metadata.name)' | grep -c speedtest || true)"
+  echo "remaining services: $(gcloud run services list --region "$REGION" --format='value(metadata.name)' | tr '\n' ' ')"
   echo "CLEANUP DONE"
+  ;;
+finish)
+  # after cleanup: make sure both temporary services and the test image are gone, and no test rows are left
+  for s in $OLD $NEW; do
+    if gcloud run services describe "$s" --region "$REGION" --format='value(metadata.name)' > /dev/null 2>&1; then
+      img=$(gcloud run services describe "$s" --region "$REGION" --format='value(spec.template.spec.containers[0].image)')
+      gcloud run services delete "$s" --region "$REGION" --quiet
+      case "$img" in *"/$NEW:speedtest"*) gcloud artifacts docker images delete "$img" --delete-tags --quiet > /dev/null 2>&1 && echo "deleted test image" ;; esac
+    fi
+  done
+  tmp=$(mktemp -d)
+  gcloud run services describe "$LIVE" --region "$REGION" --format=json > "$tmp/live.json"
+  node -e 'const s=require(process.argv[1]);const e=s.spec.template.spec.containers[0].env.find(x=>x.name==="DATABASE_URL");process.stdout.write(e.value)' "$tmp/live.json" > "$tmp/dburl"
+  # sessions the test runs may have created (they carry the test display names): back up, then delete
+  q="FROM user_sessions WHERE sid LIKE 'speedtest-%' OR sess::text LIKE '%測速測試員%'"
+  (cd "$KEEP" && psql "$(cat "$tmp/dburl")" -v ON_ERROR_STOP=1 -q -c "\\copy (SELECT * $q) TO 'backup_test_sessions.csv' CSV HEADER")
+  psql "$(cat "$tmp/dburl")" -v ON_ERROR_STOP=1 -c "DELETE $q"
+  echo "test rows left (employees, sessions, attendance):"
+  psql "$(cat "$tmp/dburl")" -At -F ' ' -c "SELECT (SELECT count(*) FROM employees WHERE id_number LIKE 'SPEEDTEST-%'), (SELECT count(*) FROM user_sessions WHERE sid LIKE 'speedtest-%' OR sess::text LIKE '%測速測試員%'), (SELECT count(*) FROM temporary_attendance t JOIN employees e ON e.id = t.employee_id WHERE e.id_number LIKE 'SPEEDTEST-%')"
+  rm -rf "$tmp"
+  echo "test images left: $(gcloud artifacts docker images list "$(dirname "$(gcloud run services describe "$LIVE" --region "$REGION" --format='value(spec.template.spec.containers[0].image)')")" --format='value(package)' 2>/dev/null | grep -c "/$NEW\$" || true)"
+  echo "remaining services: $(gcloud run services list --region "$REGION" --format='value(metadata.name)' | tr '\n' ' ')"
+  echo "FINISH DONE"
   ;;
 *) echo "unknown command"; exit 1 ;;
 esac
