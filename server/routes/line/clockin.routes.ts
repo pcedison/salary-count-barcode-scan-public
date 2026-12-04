@@ -15,13 +15,20 @@ import {
 } from '../../services/workedHolidayAttendance';
 import { log, requireLineSession, ensureConfigured, assertAuthorizedLineUser } from './shared';
 import { prefetchHolidayCalendar, settle, unwrap } from './clockin-prefetch';
+import { ClockInTimer, registerClockInTimingRoute } from './clockin-timing';
+import { getRememberedLineUser } from './remember';
 
 export function registerLineClockInRoutes(app: Express): void {
+  registerClockInTimingRoute(app);
+
   app.post('/api/line/clock-in', lineClockInLimiter, async (req, res) => {
+    const timer = new ClockInTimer();
     if (!ensureConfigured(res)) return;
     const lineSession = requireLineSession(req, res);
     if (!lineSession) return;
     if (!assertAuthorizedLineUser(req, res, lineSession, req.body?.lineUserId)) return;
+    const remembered = !req.session?.lineAuth && !req.session?.lineTemp && getRememberedLineUser(req) !== null;
+    timer.mark('auth');
 
     try {
       // Use client-captured timestamp when available to avoid recording delay
@@ -64,6 +71,7 @@ export function registerLineClockInRoutes(app: Express): void {
       }
 
       const todayRecords = (await unwrap(recordsPrefetch)).filter((record) => record.employeeId === employee.id);
+      timer.mark('read');
       const normalizedDateKey = normalizeDateToSlash(dateKey);
       const todayFiltered = todayRecords.filter(
         (record) => normalizeDateToSlash(record.date) === normalizedDateKey
@@ -77,6 +85,7 @@ export function registerLineClockInRoutes(app: Express): void {
       // or a new clock-in. Answer with what was already recorded.
       const repeat = findRepeatScan(todayFiltered, incomplete, time);
       if (repeat) {
+        timer.finish(res, { action: repeat.action, duplicate: true, remembered });
         return res.json({
           success: true,
           duplicate: true,
@@ -113,6 +122,9 @@ export function registerLineClockInRoutes(app: Express): void {
         }
         isClockIn = true;
       }
+
+      timer.mark('write');
+      timer.finish(res, { action: isClockIn ? 'clock-in' : 'clock-out', duplicate: false, remembered });
 
       sendClockInNotification(lineSession.lineUserId, employee.name, time, isClockIn).catch((err) =>
         log.warn('Failed to send LINE clock-in notification', err)

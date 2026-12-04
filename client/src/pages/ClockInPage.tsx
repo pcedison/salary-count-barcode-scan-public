@@ -5,6 +5,7 @@ import { Input } from '@/components/ui/input';
 import { Loader2, CheckCircle2, XCircle, LogIn, UserCheck } from 'lucide-react';
 import { apiRequest } from '@/lib/queryClient';
 import { hasRememberHint, tryRememberedClockIn } from '@/lib/rememberedClockIn';
+import { collectClockInTiming, parseServerTotal, sendClockInTiming } from '@/lib/clockInTiming';
 
 type PageState =
   | 'loading'
@@ -48,9 +49,22 @@ export default function ClockInPage() {
     try {
       const body: Record<string, string> = { lineUserId: userId };
       if (clientTimestamp) body.clientTimestamp = clientTimestamp;
+      const sentMs = performance.now();
       const res = await apiRequest('POST', '/api/line/clock-in', body);
       const data = await res.json();
       if (data.success) {
+        // 只有伺服器開了測速記錄（回 Server-Timing）才送頁面計時
+        const serverTotalMs = parseServerTotal(res.headers.get('server-timing'));
+        if (serverTotalMs !== undefined) {
+          sendClockInTiming(collectClockInTiming({
+            flow: LIFF_ID ? 'liff' : 'manual',
+            action: data.action,
+            duplicate: data.duplicate === true,
+            clockInSentMs: sentMs,
+            clockInDoneMs: performance.now(),
+            serverTotalMs
+          }));
+        }
         setClockResult({
           action: data.action,
           employeeName: data.employeeName,
@@ -93,6 +107,16 @@ export default function ClockInPage() {
         if (!LIFF_ID && hasRememberHint()) {
           const quick = await tryRememberedClockIn(scannedAt);
           if (quick) {
+            if (quick.serverTotalMs !== undefined && quick.sentMs !== undefined && quick.doneMs !== undefined) {
+              sendClockInTiming(collectClockInTiming({
+                flow: 'remembered',
+                action: quick.action,
+                duplicate: quick.duplicate,
+                clockInSentMs: quick.sentMs,
+                clockInDoneMs: quick.doneMs,
+                serverTotalMs: quick.serverTotalMs
+              }));
+            }
             setClockResult(quick);
             setState('success');
             return;

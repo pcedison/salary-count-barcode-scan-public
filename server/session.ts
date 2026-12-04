@@ -145,7 +145,8 @@ export function isSessionFreePath(requestPath: string): boolean {
     lower.startsWith('/assets/') ||
     lower === '/favicon.ico' ||
     lower === '/live' ||
-    lower === '/ready'
+    lower === '/ready' ||
+    lower === '/api/line/clock-in-timing'
   );
 }
 

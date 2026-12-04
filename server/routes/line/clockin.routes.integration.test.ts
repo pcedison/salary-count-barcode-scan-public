@@ -390,3 +390,42 @@ describe('reading today\'s rows by LINE account', () => {
     }
   });
 });
+
+describe('temporary speed logging', () => {
+  beforeEach(() => {
+    lineState.employee = { id: 9, name: '員工', department: '測試部', active: true };
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-26T02:00:00.000Z') });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    delete process.env.CLOCKIN_TIMING_LOG;
+  });
+
+  it('sends no Server-Timing header while the switch is off', async () => {
+    const server = await startServer();
+    try {
+      const result = await clockIn(server.baseUrl);
+      expect(result.body).toMatchObject({ success: true });
+      expect(result.response.headers.get('server-timing')).toBeNull();
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('reports read, write and total milliseconds when switched on, with the same clock-in result', async () => {
+    process.env.CLOCKIN_TIMING_LOG = 'on';
+    const server = await startServer();
+    try {
+      const result = await clockIn(server.baseUrl);
+      expect(result.body).toMatchObject({ success: true, action: 'clock-in' });
+      const header = result.response.headers.get('server-timing') ?? '';
+      expect(header).toMatch(/auth;dur=[\d.]+/);
+      expect(header).toMatch(/read;dur=[\d.]+/);
+      expect(header).toMatch(/write;dur=[\d.]+/);
+      expect(header).toMatch(/total;dur=[\d.]+/);
+      expect(storageMock.createTemporaryAttendance).toHaveBeenCalledOnce();
+    } finally {
+      await server.close();
+    }
+  });
+});

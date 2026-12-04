@@ -1,9 +1,15 @@
+import { parseServerTotal } from './clockInTiming';
+
 export interface RememberedClockInResult {
   action: 'clock-in' | 'clock-out';
   employeeName: string;
   clockTime: string;
   department?: string;
   duplicate?: boolean;
+  /** performance.now() 量的送出與收到時間（毫秒，從開啟網頁算起） */
+  sentMs?: number;
+  doneMs?: number;
+  serverTotalMs?: number;
 }
 
 /**
@@ -20,7 +26,9 @@ export async function tryRememberedClockIn(
   clientTimestamp: string,
   fetchImpl: typeof fetch = fetch
 ): Promise<RememberedClockInResult | null> {
+  const now = () => (typeof performance === 'undefined' ? Date.now() : performance.now());
   try {
+    const sentMs = now();
     const res = await fetchImpl('/api/line/clock-in', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -35,7 +43,10 @@ export async function tryRememberedClockIn(
       employeeName: data.employeeName,
       clockTime: data.clockTime,
       department: data.department,
-      duplicate: data.duplicate === true
+      duplicate: data.duplicate === true,
+      sentMs,
+      doneMs: now(),
+      serverTotalMs: parseServerTotal(res.headers.get('server-timing'))
     };
   } catch {
     return null;
