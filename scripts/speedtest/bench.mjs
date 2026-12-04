@@ -55,9 +55,11 @@ function req(base, urlPath, { method = 'GET', headers = {}, body, cookie } = {})
   for (const [k, v] of Object.entries(h)) args.push('-H', `${k}: ${v}`);
   if (payload !== undefined) args.push('--data-binary', '@-');
   args.push(base + urlPath);
-  return new Promise((resolve, reject) => {
-    const child = execFile('curl', args, { maxBuffer: 1 << 20 }, (err, stdout) => {
-      if (err) return reject(new Error(`curl ${method} ${urlPath}: ${err.message}`));
+  // retry curl's own network failures (DNS 6, connect 7: nothing reached the server) a few times
+  const once = () => new Promise((resolve, reject) => {
+    const child = execFile('curl', args, { maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
+      // never put args in an error: they hold the auth token and a session cookie
+      if (err) return reject(Object.assign(new Error(`curl ${method} ${urlPath} failed (exit ${err.code}): ${String(stderr).trim().slice(0, 120)}`), { curlExit: err.code }));
       const w = JSON.parse(stdout);
       const ms = (w.time_total - w.time_pretransfer) * 1000;
       const wire = fs.existsSync(bodyFile) ? fs.readFileSync(bodyFile) : Buffer.alloc(0);
@@ -73,6 +75,15 @@ function req(base, urlPath, { method = 'GET', headers = {}, body, cookie } = {})
     });
     child.stdin.end(payload ?? '');
   });
+  return (async () => {
+    for (let attempt = 1; ; attempt++) {
+      try { return await once(); } catch (e) {
+        if (attempt >= 4 || ![6, 7].includes(e.curlExit)) throw e;
+        console.log(`  (network retry ${attempt}: ${method} ${urlPath})`);
+        await sleep(300 * attempt);
+      }
+    }
+  })();
 }
 
 // ---- asset discovery (like a browser's first visit) ----
