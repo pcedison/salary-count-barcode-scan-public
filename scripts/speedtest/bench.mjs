@@ -4,7 +4,7 @@
 // --quick skips the 15-minute wait (for a dry run; old round C is dropped).
 import fs from 'node:fs';
 import path from 'node:path';
-import http2 from 'node:http2';
+import { execFile } from 'node:child_process';
 import zlib from 'node:zlib';
 import { median, percentile } from './lib.mjs';
 
@@ -21,52 +21,58 @@ fs.writeFileSync(statesPath, '');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => performance.now();
 
-// HTTP/2, one connection per host, like a phone browser. (HTTP/1.1 keep-alive to
-// Cloud Run stalled on large bodies in Cloud Shell; undici fetch did the same.)
-const sessions = new Map();
-function sessionFor(origin) {
-  let s = sessions.get(origin);
-  if (!s || s.closed || s.destroyed) {
-    s = http2.connect(origin);
-    s.on('error', () => sessions.delete(origin));
-    s.on('goaway', () => sessions.delete(origin));
-    sessions.set(origin, s);
-  }
-  return s;
-}
+// Requests go through curl (HTTP/2). Node's own HTTP clients (fetch, https, http2)
+// stalled on bodies over ~100 KB in Cloud Shell while curl took tens of ms.
+// Each request is timed from curl's own clock, from pretransfer to the end, so a
+// new connection's TCP/TLS setup is left out, as on a browser's reused connection.
+const tmpDir = fs.mkdtempSync(path.join(workDir, 'req-'));
+let reqSeq = 0;
 class Headers2 {
   constructor(raw) { this.raw = raw; }
-  get(name) { const v = this.raw[name.toLowerCase()]; return v === undefined ? null : Array.isArray(v) ? v.join(', ') : String(v); }
+  get(name) { const v = this.raw[name.toLowerCase()]; return v === undefined ? null : v.join(', '); }
+}
+function parseHeaderFile(file) {
+  const blocks = fs.readFileSync(file, 'utf8').split(/\r?\n\r?\n/).filter((b) => b.trim());
+  const lines = (blocks.at(-1) ?? '').split(/\r?\n/);
+  const raw = {};
+  for (const line of lines.slice(1)) {
+    const i = line.indexOf(':');
+    if (i <= 0) continue;
+    const k = line.slice(0, i).trim().toLowerCase();
+    (raw[k] ??= []).push(line.slice(i + 1).trim());
+  }
+  return raw;
 }
 function req(base, urlPath, { method = 'GET', headers = {}, body, cookie } = {}) {
-  const h = { ':method': method, ':path': urlPath, 'user-agent': 'speedtest/1 (Mobile)', 'accept-encoding': 'br, gzip' };
-  for (const [k, v] of Object.entries(headers)) h[k.toLowerCase()] = v;
-  if (idToken) h.authorization = `Bearer ${idToken}`;
-  if (cookie) h.cookie = cookie;
-  const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
-  if (payload) { h['content-type'] = 'application/json'; h['content-length'] = payload.length; }
-  const t = now();
+  const h = { 'User-Agent': 'speedtest/1 (Mobile)', 'Accept-Encoding': 'br, gzip', ...headers };
+  if (idToken) h.Authorization = `Bearer ${idToken}`;
+  if (cookie) h.Cookie = cookie;
+  const payload = body === undefined ? undefined : JSON.stringify(body);
+  if (payload !== undefined) h['Content-Type'] = 'application/json';
+  const n = ++reqSeq;
+  const bodyFile = path.join(tmpDir, `${n}.body`);
+  const headFile = path.join(tmpDir, `${n}.head`);
+  const args = ['-s', '-S', '--http2', '--max-time', '60', '-X', method, '-o', bodyFile, '-D', headFile, '-w', '%{json}'];
+  for (const [k, v] of Object.entries(h)) args.push('-H', `${k}: ${v}`);
+  if (payload !== undefined) args.push('--data-binary', '@-');
+  args.push(base + urlPath);
   return new Promise((resolve, reject) => {
-    const st = sessionFor(new URL(base).origin).request(h, { endStream: !payload });
-    let resHeaders = {};
-    const chunks = [];
-    st.on('response', (rh) => { resHeaders = rh; });
-    st.on('data', (c) => chunks.push(c));
-    st.setTimeout(60000, () => st.close(http2.constants.NGHTTP2_CANCEL));
-    st.on('error', reject);
-    st.on('close', () => {
-      if (!resHeaders[':status']) return reject(new Error(`no response ${method} ${urlPath}`));
-      const wire = Buffer.concat(chunks);
-      const ms = now() - t;
-      const enc = resHeaders['content-encoding'];
+    const child = execFile('curl', args, { maxBuffer: 1 << 20 }, (err, stdout) => {
+      if (err) return reject(new Error(`curl ${method} ${urlPath}: ${err.message}`));
+      const w = JSON.parse(stdout);
+      const ms = (w.time_total - w.time_pretransfer) * 1000;
+      const wire = fs.existsSync(bodyFile) ? fs.readFileSync(bodyFile) : Buffer.alloc(0);
+      const raw = parseHeaderFile(headFile);
+      fs.rmSync(bodyFile, { force: true }); fs.rmSync(headFile, { force: true });
+      const enc = raw['content-encoding']?.[0];
       let buf = wire;
       try {
         if (enc === 'br') buf = zlib.brotliDecompressSync(wire);
         else if (enc === 'gzip') buf = zlib.gunzipSync(wire);
       } catch { buf = wire; }
-      resolve({ status: Number(resHeaders[':status']), ms, bytes: wire.length, headers: new Headers2(resHeaders), text: () => buf.toString('utf8') });
+      resolve({ status: Number(w.http_code), ms, bytes: wire.length, headers: new Headers2(raw), text: () => buf.toString('utf8') });
     });
-    if (payload) st.end(payload);
+    child.stdin.end(payload ?? '');
   });
 }
 
@@ -103,7 +109,8 @@ async function loadPage(base, cache, cookie) {
   const background = toCheck.filter(([p]) => !/\.(js|css)$/.test(p));
   const bg = Promise.all(background.map(([p, c]) => req(base, p, { cookie, headers: c.etag ? { 'If-None-Match': c.etag } : {} })));
   const blk = await Promise.all(blocking.map(([p, c]) => req(base, p, { cookie, headers: c.etag ? { 'If-None-Match': c.etag } : {} })));
-  const readyMs = now() - t;
+  // parallel requests count as the slowest of them (curl's own clock, see req)
+  const readyMs = html.ms + Math.max(0, ...blk.map((r) => r.ms));
   return { readyMs, htmlStatus: html.status, revalidated: toCheck.length, statuses: blk.map((r) => r.status), bg };
 }
 
@@ -117,10 +124,9 @@ async function oldScan(f, cache) {
   // pass 1: session expired -> page shows 使用 LINE 登入
   const p1 = await loadPage(oldBase, cache);
   const bg1 = backgroundCalls(oldBase);
-  let t = now();
   const cfg1 = await req(oldBase, '/api/line/config');
   const tmp1 = await req(oldBase, '/api/line/temp-data');
-  steps.pass1 = p1.readyMs + (now() - t);
+  steps.pass1 = p1.readyMs + cfg1.ms + tmp1.ms;
   // tap 使用 LINE 登入 -> /api/line/login (server makes OAuth state, 302 to LINE)
   const login = await req(oldBase, '/api/line/login');
   steps.login = login.ms;
@@ -131,15 +137,14 @@ async function oldScan(f, cache) {
   // pass 2: back on /clock-in with a LINE session
   const p2 = await loadPage(oldBase, cache, f.cookie);
   const bg2 = backgroundCalls(oldBase, f.cookie);
-  t = now();
   const cfg2 = await req(oldBase, '/api/line/config', { cookie: f.cookie });
   const tmp2 = await req(oldBase, '/api/line/temp-data', { cookie: f.cookie });
   const bind = await req(oldBase, `/api/line/binding-status/${encodeURIComponent(f.lineUserId)}`, { cookie: f.cookie });
-  steps.pass2 = p2.readyMs + (now() - t);
+  steps.pass2 = p2.readyMs + cfg2.ms + tmp2.ms + bind.ms;
   // tap 確認打卡
   const ci = await req(oldBase, '/api/line/clock-in', { method: 'POST', cookie: f.cookie, body: { lineUserId: f.lineUserId, clientTimestamp: new Date().toISOString() } });
   steps.clockIn = ci.ms;
-  const total = now() - t0;
+  const total = Object.values(steps).reduce((a, b) => a + b, 0);
   await Promise.allSettled([bg1, bg2, p1.bg, p2.bg]);
   let action = null;
   try { action = JSON.parse(ci.text()).action; } catch {}
@@ -158,7 +163,7 @@ async function newScan(f, cache) {
   const bg = backgroundCalls(newBase, f.cookie);
   const ci = await req(newBase, '/api/line/clock-in', { method: 'POST', cookie: f.cookie, body: { clientTimestamp: new Date().toISOString() } });
   steps.clockIn = ci.ms;
-  const total = now() - t0;
+  const total = Object.values(steps).reduce((a, b) => a + b, 0);
   await Promise.allSettled([bg, p.bg]);
   let data = {};
   try { data = JSON.parse(ci.text()); } catch {}
@@ -226,4 +231,4 @@ for (const v of ['old', 'new']) {
 }
 fs.writeFileSync(path.join(workDir, 'summary.json'), JSON.stringify(summary, null, 2));
 console.log('SUMMARY ' + JSON.stringify(summary));
-for (const x of sessions.values()) x.close();
+fs.rmSync(tmpDir, { recursive: true, force: true });
