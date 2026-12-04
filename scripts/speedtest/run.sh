@@ -5,7 +5,7 @@
 #   run.sh logs     server-side latency from Cloud Run request logs
 #   run.sh cleanup  back up and delete test rows, delete both services and the test image
 set -euo pipefail
-cmd=${1:?usage: run.sh setup|bench|logs|cleanup}
+cmd=${1:?usage: run.sh setup|bench|diag|logs|cleanup}
 REGION=asia-east1
 LIVE=salary-scan-standby
 OLD=salary-scan-speedtest-old
@@ -49,6 +49,18 @@ bench)
   ID_TOKEN=$(gcloud auth print-identity-token) node "$HERE/bench.mjs" "$(url_of $OLD)" "$(url_of $NEW)" "$WORK" ${2:-} 2>&1 | tee "$WORK/bench.log"
   cp "$WORK/results.jsonl" "$WORK/summary.json" "$WORK/bench.log" "$KEEP/"
   echo "BENCH DONE"
+  ;;
+diag)
+  pkill -f bench.mjs || true
+  T=$(gcloud auth print-identity-token); U=$(url_of $OLD)
+  for name in vendor-ui vendor-line; do
+    F=$(curl -s -H "Authorization: Bearer $T" "$U/clock-in" | grep -o "/assets/$name[^\"]*" | head -1)
+    echo "== $F"
+    ID_TOKEN=$T timeout 100 node "$HERE/diag.mjs" "$U$F" 'br, gzip' 2 || true
+    ID_TOKEN=$T timeout 100 node "$HERE/diag.mjs" "$U$F" identity 2 || true
+    curl -s -o /dev/null -H 'Accept-Encoding: br, gzip' -H "Authorization: Bearer $T" -w 'curl %{http_code} %{time_total}s %{size_download}B http%{http_version} %{remote_ip}\n' "$U$F"
+  done
+  echo "DIAG DONE"
   ;;
 logs)
   since=$(cat "$WORK/started_at")
