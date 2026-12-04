@@ -48,6 +48,11 @@ setup)
 bench)
   # token and URLs first, then optional DELAY seconds (e.g. to let the old copy's rate limit reset)
   tok=$(gcloud auth print-identity-token); old_url=$(url_of $OLD); new_url=$(url_of $NEW)
+  for u in "$old_url" "$new_url"; do
+    code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $tok" "$u/live")
+    [ "$code" = 200 ] || { echo "preflight: $u/live returned $code (sign-in token not accepted); stopping"; exit 1; }
+  done
+  echo "preflight ok"
   if [ -n "${DELAY:-}" ]; then echo "starting in $DELAY s"; sleep "$DELAY"; fi
   date -u
   ID_TOKEN=$tok node "$HERE/bench.mjs" "$old_url" "$new_url" "$WORK" ${2:-} 2>&1 | tee "$WORK/bench.log"
