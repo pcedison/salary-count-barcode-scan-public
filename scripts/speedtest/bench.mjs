@@ -4,8 +4,7 @@
 // --quick skips the 15-minute wait (for a dry run; old round C is dropped).
 import fs from 'node:fs';
 import path from 'node:path';
-import https from 'node:https';
-import http from 'node:http';
+import http2 from 'node:http2';
 import zlib from 'node:zlib';
 import { median, percentile } from './lib.mjs';
 
@@ -22,47 +21,52 @@ fs.writeFileSync(statesPath, '');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => performance.now();
 
-// node:https with one keep-alive agent per host, like a browser reusing its connection.
-// (undici fetch stalled on large bodies in Cloud Shell's Node build.)
-const agents = new Map();
-function agentFor(u) {
-  const host = { key: u.host, proto: u.protocol };
-  if (!agents.has(host.key)) agents.set(host.key, new (host.proto === 'http:' ? http : https).Agent({ keepAlive: true, maxSockets: 6 }));
-  return agents.get(host.key);
+// HTTP/2, one connection per host, like a phone browser. (HTTP/1.1 keep-alive to
+// Cloud Run stalled on large bodies in Cloud Shell; undici fetch did the same.)
+const sessions = new Map();
+function sessionFor(origin) {
+  let s = sessions.get(origin);
+  if (!s || s.closed || s.destroyed) {
+    s = http2.connect(origin);
+    s.on('error', () => sessions.delete(origin));
+    s.on('goaway', () => sessions.delete(origin));
+    sessions.set(origin, s);
+  }
+  return s;
 }
 class Headers2 {
   constructor(raw) { this.raw = raw; }
   get(name) { const v = this.raw[name.toLowerCase()]; return v === undefined ? null : Array.isArray(v) ? v.join(', ') : String(v); }
 }
 function req(base, urlPath, { method = 'GET', headers = {}, body, cookie } = {}) {
-  const h = { 'User-Agent': 'speedtest/1 (Mobile)', 'Accept-Encoding': 'br, gzip', ...headers };
-  if (idToken) h.Authorization = `Bearer ${idToken}`;
-  if (cookie) h.Cookie = cookie;
+  const h = { ':method': method, ':path': urlPath, 'user-agent': 'speedtest/1 (Mobile)', 'accept-encoding': 'br, gzip' };
+  for (const [k, v] of Object.entries(headers)) h[k.toLowerCase()] = v;
+  if (idToken) h.authorization = `Bearer ${idToken}`;
+  if (cookie) h.cookie = cookie;
   const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
-  if (payload) { h['Content-Type'] = 'application/json'; h['Content-Length'] = payload.length; }
-  const u = new URL(base + urlPath);
+  if (payload) { h['content-type'] = 'application/json'; h['content-length'] = payload.length; }
   const t = now();
   return new Promise((resolve, reject) => {
-    const r = (u.protocol === 'http:' ? http : https).request(u, { method, headers: h, agent: agentFor(u) }, (res) => {
-      const chunks = [];
-      res.on('data', (c) => chunks.push(c));
-      res.on('error', reject);
-      res.on('end', () => {
-        const wire = Buffer.concat(chunks);
-        const ms = now() - t;
-        const enc = res.headers['content-encoding'];
-        let buf = wire;
-        try {
-          if (enc === 'br') buf = zlib.brotliDecompressSync(wire);
-          else if (enc === 'gzip') buf = zlib.gunzipSync(wire);
-        } catch { buf = wire; }
-        resolve({ status: res.statusCode, ms, bytes: wire.length, headers: new Headers2(res.headers), text: () => buf.toString('utf8') });
-      });
+    const st = sessionFor(new URL(base).origin).request(h, { endStream: !payload });
+    let resHeaders = {};
+    const chunks = [];
+    st.on('response', (rh) => { resHeaders = rh; });
+    st.on('data', (c) => chunks.push(c));
+    st.setTimeout(60000, () => st.close(http2.constants.NGHTTP2_CANCEL));
+    st.on('error', reject);
+    st.on('close', () => {
+      if (!resHeaders[':status']) return reject(new Error(`no response ${method} ${urlPath}`));
+      const wire = Buffer.concat(chunks);
+      const ms = now() - t;
+      const enc = resHeaders['content-encoding'];
+      let buf = wire;
+      try {
+        if (enc === 'br') buf = zlib.brotliDecompressSync(wire);
+        else if (enc === 'gzip') buf = zlib.gunzipSync(wire);
+      } catch { buf = wire; }
+      resolve({ status: Number(resHeaders[':status']), ms, bytes: wire.length, headers: new Headers2(resHeaders), text: () => buf.toString('utf8') });
     });
-    r.setTimeout(60000, () => r.destroy(new Error(`timeout ${method} ${urlPath}`)));
-    r.on('error', reject);
-    if (payload) r.write(payload);
-    r.end();
+    if (payload) st.end(payload);
   });
 }
 
@@ -222,4 +226,4 @@ for (const v of ['old', 'new']) {
 }
 fs.writeFileSync(path.join(workDir, 'summary.json'), JSON.stringify(summary, null, 2));
 console.log('SUMMARY ' + JSON.stringify(summary));
-for (const a of agents.values()) a.destroy();
+for (const x of sessions.values()) x.close();
