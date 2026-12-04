@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Clock-in speed test, run in Cloud Shell. Test data only; see README.md.
+#   run.sh setup    build the new version, start two temporary services, add test employees
+#   run.sh bench    time old vs new (about 17 minutes; --quick skips the long wait)
+#   run.sh logs     server-side latency from Cloud Run request logs
+#   run.sh cleanup  back up and delete test rows, delete both services and the test image
+set -euo pipefail
+cmd=${1:?usage: run.sh setup|bench|logs|cleanup}
+REGION=asia-east1
+LIVE=salary-scan-standby
+OLD=salary-scan-speedtest-old
+NEW=salary-scan-speedtest
+WORK=$HOME/speedtest-work
+KEEP=$HOME/speedtest-results
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO_URL=https://github.com/pcedison/salary-count-barcode-scan-public
+umask 077
+mkdir -p "$WORK" "$KEEP"
+[ -n "$(gcloud config get-value project 2>/dev/null)" ] || { echo "no gcloud project set"; exit 1; }
+
+new_image() {
+  local live_image
+  live_image=$(node -e 'const s=require(process.argv[1]);console.log(s.spec.template.spec.containers[0].image)' "$WORK/live.json")
+  echo "${live_image%/*}/$NEW:speedtest"
+}
+url_of() { gcloud run services describe "$1" --region "$REGION" --format='value(status.url)'; }
+
+case "$cmd" in
+setup)
+  [ -s "$WORK/test_session_secret" ] || openssl rand -hex 32 > "$WORK/test_session_secret"
+  gcloud run services describe "$LIVE" --region "$REGION" --format=json > "$WORK/live.json"
+  IMAGE=$(new_image)
+  rm -rf "$WORK/src"
+  git clone -q -b perf/clockin-speed --depth 1 "$REPO_URL" "$WORK/src"
+  echo "building new version: $(git -C "$WORK/src" log --oneline -1)"
+  gcloud builds submit "$WORK/src" --tag "$IMAGE" --quiet > "$WORK/build.log" 2>&1 || { tail -30 "$WORK/build.log"; exit 1; }
+  echo "build ok"
+  node "$HERE/prepare.mjs" "$WORK/live.json" "$WORK" "$IMAGE"
+  gcloud run services replace "$WORK/old.json" --region "$REGION" --quiet > /dev/null
+  gcloud run services replace "$WORK/new.json" --region "$REGION" --quiet > /dev/null
+  echo "old copy: $(url_of $OLD)"
+  echo "new:      $(url_of $NEW)"
+  node "$HERE/seed.mjs" "$WORK" 5 10
+  psql "$(cat "$WORK/dburl")" -v ON_ERROR_STOP=1 -q -f "$WORK/seed.sql"
+  date -u +%Y-%m-%dT%H:%M:%SZ > "$WORK/started_at"
+  echo "SETUP DONE"
+  ;;
+bench)
+  ID_TOKEN=$(gcloud auth print-identity-token) node "$HERE/bench.mjs" "$(url_of $OLD)" "$(url_of $NEW)" "$WORK" ${2:-} 2>&1 | tee "$WORK/bench.log"
+  cp "$WORK/results.jsonl" "$WORK/summary.json" "$WORK/bench.log" "$KEEP/"
+  echo "BENCH DONE"
+  ;;
+logs)
+  since=$(cat "$WORK/started_at")
+  for s in $OLD $NEW; do
+    gcloud logging read "resource.type=cloud_run_revision AND resource.labels.service_name=$s AND timestamp>=\"$since\" AND httpRequest.requestUrl:\"/\"" --format=json --limit=5000 > "$WORK/logs-$s.json"
+  done
+  node "$HERE/logs.mjs" "$WORK/logs-$OLD.json" "$WORK/logs-$NEW.json" | tee "$KEEP/server-latency.txt"
+  gcloud logging read "resource.type=cloud_run_revision AND resource.labels.service_name=$NEW AND timestamp>=\"$since\" AND textPayload:\"clock-in timing\"" --format='value(textPayload)' --limit=100 > "$KEEP/new-clockin-timing.txt" || true
+  echo "LOGS DONE"
+  ;;
+cleanup)
+  cd "$WORK"
+  if [ -s states.txt ]; then
+    { echo "DELETE FROM oauth_states WHERE state IN ("; sed "s/'/''/g; s/.*/'&'/" states.txt | paste -sd, -; echo ");"; } > states.sql
+    psql "$(cat dburl)" -v ON_ERROR_STOP=1 -q -f states.sql
+  fi
+  psql "$(cat dburl)" -v ON_ERROR_STOP=1 -f cleanup.sql
+  mv backup_attendance.csv backup_employees.csv "$KEEP/" 2>/dev/null || true
+  for s in $OLD $NEW; do gcloud run services delete "$s" --region "$REGION" --quiet || true; done
+  gcloud artifacts docker images delete "$(new_image)" --delete-tags --quiet > /dev/null 2>&1 || echo "(test image already gone)"
+  rm -rf "$WORK"
+  echo "remaining test services: $(gcloud run services list --region "$REGION" --format='value(metadata.name)' | grep -c speedtest || true)"
+  echo "CLEANUP DONE"
+  ;;
+*) echo "unknown command"; exit 1 ;;
+esac
