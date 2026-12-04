@@ -4,6 +4,9 @@
 // --quick skips the 15-minute wait (for a dry run; old round C is dropped).
 import fs from 'node:fs';
 import path from 'node:path';
+import https from 'node:https';
+import http from 'node:http';
+import zlib from 'node:zlib';
 import { median, percentile } from './lib.mjs';
 
 const [oldBase, newBase, workDir, flag] = process.argv.slice(2);
@@ -19,17 +22,48 @@ fs.writeFileSync(statesPath, '');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => performance.now();
 
-async function req(base, urlPath, { method = 'GET', headers = {}, body, cookie } = {}) {
+// node:https with one keep-alive agent per host, like a browser reusing its connection.
+// (undici fetch stalled on large bodies in Cloud Shell's Node build.)
+const agents = new Map();
+function agentFor(u) {
+  const host = { key: u.host, proto: u.protocol };
+  if (!agents.has(host.key)) agents.set(host.key, new (host.proto === 'http:' ? http : https).Agent({ keepAlive: true, maxSockets: 6 }));
+  return agents.get(host.key);
+}
+class Headers2 {
+  constructor(raw) { this.raw = raw; }
+  get(name) { const v = this.raw[name.toLowerCase()]; return v === undefined ? null : Array.isArray(v) ? v.join(', ') : String(v); }
+}
+function req(base, urlPath, { method = 'GET', headers = {}, body, cookie } = {}) {
   const h = { 'User-Agent': 'speedtest/1 (Mobile)', 'Accept-Encoding': 'br, gzip', ...headers };
   if (idToken) h.Authorization = `Bearer ${idToken}`;
   if (cookie) h.Cookie = cookie;
-  if (body !== undefined) h['Content-Type'] = 'application/json';
+  const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+  if (payload) { h['Content-Type'] = 'application/json'; h['Content-Length'] = payload.length; }
+  const u = new URL(base + urlPath);
   const t = now();
-  const res = await fetch(base + urlPath, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body), redirect: 'manual' });
-  const buf = Buffer.from(await res.arrayBuffer());
-  const ms = now() - t;
-  const len = Number(res.headers.get('content-length'));
-  return { status: res.status, ms, bytes: Number.isFinite(len) && len > 0 ? len : buf.length, headers: res.headers, text: () => buf.toString('utf8') };
+  return new Promise((resolve, reject) => {
+    const r = (u.protocol === 'http:' ? http : https).request(u, { method, headers: h, agent: agentFor(u) }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('error', reject);
+      res.on('end', () => {
+        const wire = Buffer.concat(chunks);
+        const ms = now() - t;
+        const enc = res.headers['content-encoding'];
+        let buf = wire;
+        try {
+          if (enc === 'br') buf = zlib.brotliDecompressSync(wire);
+          else if (enc === 'gzip') buf = zlib.gunzipSync(wire);
+        } catch { buf = wire; }
+        resolve({ status: res.statusCode, ms, bytes: wire.length, headers: new Headers2(res.headers), text: () => buf.toString('utf8') });
+      });
+    });
+    r.setTimeout(60000, () => r.destroy(new Error(`timeout ${method} ${urlPath}`)));
+    r.on('error', reject);
+    if (payload) r.write(payload);
+    r.end();
+  });
 }
 
 // ---- asset discovery (like a browser's first visit) ----
@@ -188,3 +222,4 @@ for (const v of ['old', 'new']) {
 }
 fs.writeFileSync(path.join(workDir, 'summary.json'), JSON.stringify(summary, null, 2));
 console.log('SUMMARY ' + JSON.stringify(summary));
+for (const a of agents.values()) a.destroy();
