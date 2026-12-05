@@ -1,20 +1,11 @@
 import type { Express } from 'express';
 
-import { normalizeDateToSlash } from '@shared/utils/specialLeaveSync';
-
 import { lineClockInLimiter } from '../../middleware/rateLimiter';
-import { storage } from '../../storage';
 import { handleRouteError } from '../route-helpers';
 import { getTaiwanDateTimeParts } from '../scan-helpers';
 import { sendClockInNotification } from '../../services/line.service';
-import {
-  WORKED_HOLIDAY_TYPE,
-  isUntouchedWorkedPlaceholder,
-  placeholderToClockIn,
-  shouldMarkClockInAsWorked
-} from '../../services/workedHolidayAttendance';
+import { REPEAT_SCAN_WINDOW_MINUTES, recordLineClockIn } from '../../services/lineClockIn';
 import { log, requireLineSession, ensureConfigured, assertAuthorizedLineUser } from './shared';
-import { prefetchHolidayCalendar, settle, unwrap } from './clockin-prefetch';
 import { ClockInTimer, registerClockInTimingRoute } from './clockin-timing';
 import { getRememberedLineUser } from './remember';
 
@@ -45,85 +36,48 @@ export function registerLineClockInRoutes(app: Express): void {
       }
       const { dateKey, time, timestamp } = getTaiwanDateTimeParts(clockBase);
 
-      // Each database query costs tens of milliseconds, so the three reads a
-      // clock-in needs start together: the employee, today's attendance rows
-      // for this LINE account, and the holiday calendar a new clock-in may
-      // need. Nothing is written until the employee has been checked.
-      const holidayPrefetch = prefetchHolidayCalendar(dateKey);
-      const recordsPrefetch = settle(
-        storage.getTemporaryAttendanceByLineUserAndDate(lineSession.lineUserId, dateKey)
-      );
+      // One statement reads today's rows and writes the clock-in, so the
+      // clock-in costs one database round trip (see services/lineClockIn.ts).
+      const outcome = await recordLineClockIn({ lineUserId: lineSession.lineUserId, dateKey, time });
+      timer.mark('db');
 
-      const employee = await storage.getEmployeeByLineUserId(lineSession.lineUserId);
-      if (!employee) {
+      if (outcome.kind === 'not_bound' || !outcome.employee) {
         return res.status(404).json({
           success: false,
           code: 'LINE_EMPLOYEE_NOT_BOUND',
           error: 'This LINE account is not bound to an employee.'
         });
       }
-      if (!employee.active) {
+      if (outcome.kind === 'inactive') {
         return res.status(403).json({
           success: false,
           code: 'EMPLOYEE_INACTIVE',
           error: 'Inactive employees cannot clock in with LINE.'
         });
       }
-
-      const todayRecords = (await unwrap(recordsPrefetch)).filter((record) => record.employeeId === employee.id);
-      timer.mark('read');
-      const normalizedDateKey = normalizeDateToSlash(dateKey);
-      const todayFiltered = todayRecords.filter(
-        (record) => normalizeDateToSlash(record.date) === normalizedDateKey
-      );
-      const incomplete = todayFiltered
-        .filter((record) => record.clockIn && !record.clockOut)
-        .sort((a, b) => (b.id ?? 0) - (a.id ?? 0))[0];
+      const employee = outcome.employee;
+      const attendance = outcome.attendance;
 
       // A second scan within a couple of minutes is almost always the same
       // person scanning twice (or the page reloading), not a real clock-out
       // or a new clock-in. Answer with what was already recorded.
-      const repeat = findRepeatScan(todayFiltered, incomplete, time);
-      if (repeat) {
-        timer.finish(res, { action: repeat.action, duplicate: true, remembered });
+      if (outcome.kind === 'duplicate_clock_in' || outcome.kind === 'duplicate_clock_out') {
+        const action = outcome.kind === 'duplicate_clock_in' ? 'clock-in' : 'clock-out';
+        timer.finish(res, { action, duplicate: true, remembered });
         return res.json({
           success: true,
           duplicate: true,
-          action: repeat.action,
+          action,
           employeeName: employee.name,
           department: employee.department,
-          clockTime: repeat.clockTime,
+          clockTime: String(action === 'clock-in' ? attendance?.clockIn : attendance?.clockOut),
           timestamp,
-          attendance: repeat.record
+          attendance
         });
       }
 
-      let attendance;
-      let isClockIn: boolean;
+      const isClockIn = outcome.kind !== 'clock_out';
 
-      if (incomplete) {
-        attendance = await storage.updateTemporaryAttendance(incomplete.id, { clockOut: time });
-        isClockIn = false;
-      } else {
-        const workedPlaceholder = todayFiltered.find(isUntouchedWorkedPlaceholder);
-        if (workedPlaceholder) {
-          attendance = await storage.updateTemporaryAttendance(workedPlaceholder.id, placeholderToClockIn(time));
-        } else {
-          const workedHoliday = await shouldMarkClockInAsWorked(employee.id, dateKey, holidayPrefetch);
-          attendance = await storage.createTemporaryAttendance({
-            employeeId: employee.id,
-            date: dateKey,
-            clockIn: time,
-            clockOut: '',
-            isHoliday: workedHoliday,
-            isBarcodeScanned: true,
-            ...(workedHoliday ? { holidayType: WORKED_HOLIDAY_TYPE } : {})
-          });
-        }
-        isClockIn = true;
-      }
-
-      timer.mark('write');
       timer.finish(res, { action: isClockIn ? 'clock-in' : 'clock-out', duplicate: false, remembered });
 
       sendClockInNotification(lineSession.lineUserId, employee.name, time, isClockIn).catch((err) =>
@@ -146,39 +100,4 @@ export function registerLineClockInRoutes(app: Express): void {
   });
 }
 
-export const REPEAT_SCAN_WINDOW_MINUTES = 2;
-
-function minutesOfDay(value: string | null | undefined): number | null {
-  const match = /^(\d{1,2}):(\d{2})$/.exec((value ?? '').trim());
-  if (!match) return null;
-  return Number(match[1]) * 60 + Number(match[2]);
-}
-
-function isWithinRepeatWindow(earlier: string | null | undefined, now: string): boolean {
-  const a = minutesOfDay(earlier);
-  const b = minutesOfDay(now);
-  if (a === null || b === null) return false;
-  const diff = b - a;
-  return diff >= 0 && diff < REPEAT_SCAN_WINDOW_MINUTES;
-}
-
-type TodayRecord = { id: number; clockIn?: string | null; clockOut?: string | null };
-
-export function findRepeatScan<T extends TodayRecord>(
-  todayRecords: T[],
-  incomplete: T | undefined,
-  time: string
-): { action: 'clock-in' | 'clock-out'; clockTime: string; record: T } | null {
-  if (incomplete) {
-    return isWithinRepeatWindow(incomplete.clockIn, time)
-      ? { action: 'clock-in', clockTime: String(incomplete.clockIn), record: incomplete }
-      : null;
-  }
-  const lastOut = todayRecords
-    .filter((record) => record.clockIn && record.clockOut)
-    .sort((a, b) => (b.id ?? 0) - (a.id ?? 0))[0];
-  if (lastOut && isWithinRepeatWindow(lastOut.clockOut, time)) {
-    return { action: 'clock-out', clockTime: String(lastOut.clockOut), record: lastOut };
-  }
-  return null;
-}
+export { REPEAT_SCAN_WINDOW_MINUTES };

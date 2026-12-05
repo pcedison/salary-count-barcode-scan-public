@@ -2,7 +2,6 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 
 import { setupAdminSession } from '../../session';
 import { createJsonTestServer, jsonRequest } from '../../test-utils/http-test-server';
-import { getTaiwanDateTimeParts } from '../scan-helpers';
 
 const TEST_LINE_SESSION_HEADER = 'x-test-line-session';
 
@@ -16,20 +15,30 @@ const lineState = vi.hoisted(() => ({
   } as Record<string, any>
 }));
 
-const storageMock = vi.hoisted(() => ({
-  getEmployeeByLineUserId: vi.fn(async (lineUserId: string) =>
-    lineUserId === lineState.lineUserId ? lineState.employee : undefined
-  ),
-  getTemporaryAttendanceByLineUserAndDate: vi.fn(async (): Promise<Array<Record<string, any>>> => []),
-  getAllHolidays: vi.fn(async (): Promise<Array<Record<string, any>>> => []),
-  getTaiwanHolidays: vi.fn(async (): Promise<Array<Record<string, any>>> => []),
-  updateTemporaryAttendance: vi.fn(async (id: number, patch: Record<string, any>) => ({ id, ...patch })),
-  createTemporaryAttendance: vi.fn(async (attendance: Record<string, any>) => ({ id: 500, ...attendance }))
+type Outcome = import('../../services/lineClockIn').LineClockInOutcome;
+
+const clockInMock = vi.hoisted(() => ({
+  // Default: the bound employee gets a new clock-in row; inactive and unbound
+  // accounts get the outcome the single statement returns for them.
+  recordLineClockIn: vi.fn(async (input: { lineUserId: string; dateKey: string; time: string }): Promise<Outcome> => {
+    if (input.lineUserId !== lineState.lineUserId) return { kind: 'not_bound' };
+    const employee = { id: lineState.employee.id, name: lineState.employee.name, department: lineState.employee.department };
+    if (!lineState.employee.active) return { kind: 'inactive', employee };
+    return {
+      kind: 'new_clock_in',
+      employee,
+      attendance: { id: 500, employeeId: employee.id, date: input.dateKey, clockIn: input.time, clockOut: '' } as Outcome['attendance']
+    };
+  })
 }));
 
-vi.mock('../../storage', () => ({
-  storage: storageMock
+vi.mock('../../services/lineClockIn', () => ({
+  REPEAT_SCAN_WINDOW_MINUTES: 2,
+  recordLineClockIn: clockInMock.recordLineClockIn
 }));
+
+// The clock-in route no longer reads storage; other modules on the import path still do.
+vi.mock('../../storage', () => ({ storage: {} }));
 
 vi.mock('../../services/line.service', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../services/line.service')>()),
@@ -92,11 +101,7 @@ async function clockIn(baseUrl: string) {
   });
 }
 
-function todayKey(): string {
-  return getTaiwanDateTimeParts().dateKey;
-}
-
-describe('line clock-in on a 假日出勤 day', () => {
+describe('answering each clock-in outcome', () => {
   beforeEach(() => {
     lineState.employee = { id: 9, name: '加班員工', department: '測試部', active: true };
     // Thursday 2026-11-26 10:00 in Taiwan; only Date is faked so the HTTP server keeps working
@@ -107,90 +112,79 @@ describe('line clock-in on a 假日出勤 day', () => {
     vi.useRealTimers();
   });
 
-  it('marks a Saturday clock-in as 假日出勤 without any 假日設定 entry', async () => {
-    vi.setSystemTime(new Date('2026-11-28T02:00:00.000Z'));
+  const employee = { id: 9, name: '加班員工', department: '測試部' };
+
+  it('passes the LINE account and the Taiwan date and time to the single statement', async () => {
     const server = await startServer();
     try {
       await clockIn(server.baseUrl);
-      expect(storageMock.createTemporaryAttendance).toHaveBeenCalledWith(
-        expect.objectContaining({ date: '2026/11/28', isHoliday: true, holidayType: 'worked' })
-      );
+      expect(clockInMock.recordLineClockIn).toHaveBeenCalledWith({
+        lineUserId: lineState.lineUserId,
+        dateKey: '2026/11/26',
+        time: '10:00'
+      });
     } finally {
       await server.close();
     }
   });
 
-  it('leaves a 補班 Saturday clock-in unmarked', async () => {
-    vi.setSystemTime(new Date('2026-11-28T02:00:00.000Z'));
-    storageMock.getTaiwanHolidays.mockResolvedValueOnce([
-      { year: 2026, holidayDate: '2026-11-28', holidayName: '補行上班', isHoliday: false }
-    ]);
+  it('answers a new clock-in, a filled placeholder and a clock-out', async () => {
     const server = await startServer();
     try {
-      await clockIn(server.baseUrl);
-      const created = storageMock.createTemporaryAttendance.mock.calls[0]?.[0];
-      expect(created).toMatchObject({ date: '2026/11/28', isHoliday: false });
-      expect(created).not.toHaveProperty('holidayType');
+      const fresh = await clockIn(server.baseUrl);
+      expect(fresh.body).toMatchObject({ success: true, action: 'clock-in', employeeName: '加班員工', clockTime: '10:00' });
+
+      clockInMock.recordLineClockIn.mockResolvedValueOnce({
+        kind: 'placeholder_clock_in',
+        employee,
+        attendance: { id: 77, clockIn: '10:00', clockOut: '', holidayType: 'worked' } as Outcome['attendance']
+      });
+      const placeholder = await clockIn(server.baseUrl);
+      expect(placeholder.body).toMatchObject({ success: true, action: 'clock-in', attendance: { id: 77 } });
+
+      clockInMock.recordLineClockIn.mockResolvedValueOnce({
+        kind: 'clock_out',
+        employee,
+        attendance: { id: 77, clockIn: '08:00', clockOut: '10:00' } as Outcome['attendance']
+      });
+      const out = await clockIn(server.baseUrl);
+      expect(out.body).toMatchObject({ success: true, action: 'clock-out', clockTime: '10:00' });
+      expect(out.body).not.toHaveProperty('duplicate');
     } finally {
       await server.close();
     }
   });
 
-  it('marks a new clock-in as 假日出勤 when 假日設定 has an entry for that employee and date', async () => {
-    storageMock.getAllHolidays.mockResolvedValueOnce([
-      { id: 41, employeeId: 9, date: todayKey(), name: '一般休息日加班', holidayType: 'worked' }
-    ]);
+  it('answers a repeat scan with the time already recorded', async () => {
+    const server = await startServer();
+    try {
+      clockInMock.recordLineClockIn.mockResolvedValueOnce({
+        kind: 'duplicate_clock_in',
+        employee,
+        attendance: { id: 77, clockIn: '09:59', clockOut: '' } as Outcome['attendance']
+      });
+      const repeatIn = await clockIn(server.baseUrl);
+      expect(repeatIn.body).toMatchObject({ success: true, duplicate: true, action: 'clock-in', clockTime: '09:59' });
+
+      clockInMock.recordLineClockIn.mockResolvedValueOnce({
+        kind: 'duplicate_clock_out',
+        employee,
+        attendance: { id: 78, clockIn: '08:00', clockOut: '09:59' } as Outcome['attendance']
+      });
+      const repeatOut = await clockIn(server.baseUrl);
+      expect(repeatOut.body).toMatchObject({ success: true, duplicate: true, action: 'clock-out', clockTime: '09:59' });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('answers 404 when the LINE account is not bound', async () => {
+    clockInMock.recordLineClockIn.mockResolvedValueOnce({ kind: 'not_bound' });
     const server = await startServer();
     try {
       const result = await clockIn(server.baseUrl);
-      expect(result.response.status).toBe(200);
-      expect(result.body.action).toBe('clock-in');
-      expect(storageMock.createTemporaryAttendance).toHaveBeenCalledWith(
-        expect.objectContaining({ employeeId: 9, isHoliday: true, holidayType: 'worked' })
-      );
-    } finally {
-      await server.close();
-    }
-  });
-
-  it('keeps an ordinary clock-in unmarked when another employee has the entry', async () => {
-    storageMock.getAllHolidays.mockResolvedValueOnce([
-      { id: 42, employeeId: 10, date: todayKey(), name: '一般休息日加班', holidayType: 'worked' }
-    ]);
-    const server = await startServer();
-    try {
-      await clockIn(server.baseUrl);
-      const created = storageMock.createTemporaryAttendance.mock.calls[0]?.[0];
-      expect(created).toMatchObject({ employeeId: 9, isHoliday: false });
-      expect(created).not.toHaveProperty('holidayType');
-    } finally {
-      await server.close();
-    }
-  });
-
-  it('turns the 08:00–17:00 placeholder into the real clock-in instead of adding a second row', async () => {
-    storageMock.getTemporaryAttendanceByLineUserAndDate.mockResolvedValueOnce([
-      {
-        id: 77,
-        employeeId: 9,
-        date: todayKey(),
-        clockIn: '08:00',
-        clockOut: '17:00',
-        isHoliday: true,
-        isBarcodeScanned: false,
-        holidayId: 41,
-        holidayType: 'worked'
-      }
-    ]);
-    const server = await startServer();
-    try {
-      const result = await clockIn(server.baseUrl);
-      expect(result.body.action).toBe('clock-in');
-      expect(storageMock.createTemporaryAttendance).not.toHaveBeenCalled();
-      expect(storageMock.updateTemporaryAttendance).toHaveBeenCalledWith(
-        77,
-        expect.objectContaining({ clockOut: '', isBarcodeScanned: true, holidayId: null, holidayType: 'worked' })
-      );
+      expect(result.response.status).toBe(404);
+      expect(result.body).toMatchObject({ success: false, code: 'LINE_EMPLOYEE_NOT_BOUND' });
     } finally {
       await server.close();
     }
@@ -238,8 +232,6 @@ describe('line clock-in routes integration', () => {
         code: 'EMPLOYEE_INACTIVE',
         error: 'Inactive employees cannot clock in with LINE.'
       });
-      expect(storageMock.createTemporaryAttendance).not.toHaveBeenCalled();
-      expect(storageMock.updateTemporaryAttendance).not.toHaveBeenCalled();
     } finally {
       await server.close();
     }
@@ -312,7 +304,7 @@ describe('remembered phone and repeat scans', () => {
         body: JSON.stringify({})
       });
       expect(off.response.status).toBe(401);
-      expect(storageMock.createTemporaryAttendance).not.toHaveBeenCalled();
+      expect(clockInMock.recordLineClockIn).not.toHaveBeenCalled();
     } finally {
       await server.close();
     }
@@ -328,63 +320,6 @@ describe('remembered phone and repeat scans', () => {
         body: JSON.stringify({})
       });
       expect(result.response.status).toBe(403);
-      expect(storageMock.createTemporaryAttendance).not.toHaveBeenCalled();
-      expect(storageMock.updateTemporaryAttendance).not.toHaveBeenCalled();
-    } finally {
-      await server.close();
-    }
-  });
-
-  it('does not clock out when the same person scans again within two minutes', async () => {
-    storageMock.getTemporaryAttendanceByLineUserAndDate.mockResolvedValue([
-      { id: 77, employeeId: 9, date: '2026/11/26', clockIn: '09:59', clockOut: '' }
-    ]);
-    const server = await startServer();
-    try {
-      const result = await clockIn(server.baseUrl);
-      expect(result.body).toMatchObject({ success: true, duplicate: true, action: 'clock-in' });
-      expect(storageMock.updateTemporaryAttendance).not.toHaveBeenCalled();
-    } finally {
-      storageMock.getTemporaryAttendanceByLineUserAndDate.mockReset();
-      storageMock.getTemporaryAttendanceByLineUserAndDate.mockImplementation(async () => []);
-      await server.close();
-    }
-  });
-
-  it('clocks out normally once the two minutes have passed', async () => {
-    storageMock.getTemporaryAttendanceByLineUserAndDate.mockResolvedValue([
-      { id: 77, employeeId: 9, date: '2026/11/26', clockIn: '09:57', clockOut: '' }
-    ]);
-    const server = await startServer();
-    try {
-      const result = await clockIn(server.baseUrl);
-      expect(result.body).toMatchObject({ success: true, action: 'clock-out' });
-      expect(storageMock.updateTemporaryAttendance).toHaveBeenCalledWith(77, { clockOut: '10:00' });
-    } finally {
-      storageMock.getTemporaryAttendanceByLineUserAndDate.mockReset();
-      storageMock.getTemporaryAttendanceByLineUserAndDate.mockImplementation(async () => []);
-      await server.close();
-    }
-  });
-});
-
-describe('reading today\'s rows by LINE account', () => {
-  beforeEach(() => {
-    lineState.employee = { id: 9, name: '員工', department: '測試部', active: true };
-    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-26T02:00:00.000Z') });
-  });
-  afterEach(() => vi.useRealTimers());
-
-  it('ignores rows that belong to another employee', async () => {
-    storageMock.getTemporaryAttendanceByLineUserAndDate.mockResolvedValueOnce([
-      { id: 88, employeeId: 10, date: '2026/11/26', clockIn: '08:00', clockOut: '' }
-    ]);
-    const server = await startServer();
-    try {
-      const result = await clockIn(server.baseUrl);
-      expect(result.body).toMatchObject({ success: true, action: 'clock-in' });
-      expect(storageMock.updateTemporaryAttendance).not.toHaveBeenCalled();
-      expect(storageMock.createTemporaryAttendance).toHaveBeenCalledOnce();
     } finally {
       await server.close();
     }
@@ -412,7 +347,7 @@ describe('temporary speed logging', () => {
     }
   });
 
-  it('reports read, write and total milliseconds when switched on, with the same clock-in result', async () => {
+  it('reports database and total milliseconds when switched on, with the same clock-in result', async () => {
     process.env.CLOCKIN_TIMING_LOG = 'on';
     const server = await startServer();
     try {
@@ -420,10 +355,9 @@ describe('temporary speed logging', () => {
       expect(result.body).toMatchObject({ success: true, action: 'clock-in' });
       const header = result.response.headers.get('server-timing') ?? '';
       expect(header).toMatch(/auth;dur=[\d.]+/);
-      expect(header).toMatch(/read;dur=[\d.]+/);
-      expect(header).toMatch(/write;dur=[\d.]+/);
+      expect(header).toMatch(/db;dur=[\d.]+/);
       expect(header).toMatch(/total;dur=[\d.]+/);
-      expect(storageMock.createTemporaryAttendance).toHaveBeenCalledOnce();
+      expect(clockInMock.recordLineClockIn).toHaveBeenCalledOnce();
     } finally {
       await server.close();
     }

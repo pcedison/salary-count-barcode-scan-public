@@ -1,5 +1,5 @@
 import { assertPayrollWritesEnabled } from './config/payrollWrites';
-import { eq, and, gt, desc, or, isNull, isNotNull, inArray, lte, ilike, type SQL, sql as drizzleSql } from "drizzle-orm";
+import { eq, and, gt, desc, or, isNull, isNotNull, lte, ilike, type SQL, sql as drizzleSql } from "drizzle-orm";
 import { normalizeDateToDash, normalizeDateToSlash } from "../shared/utils/specialLeaveSync";
 import { createLogger } from "./utils/logger";
 import {
@@ -142,7 +142,6 @@ export interface IStorage {
   getTemporaryAttendanceById(id: number): Promise<TemporaryAttendance | undefined>;
   getTemporaryAttendanceByDate(date: string): Promise<TemporaryAttendance[]>; // 查詢特定日期的所有考勤記錄
   getTemporaryAttendanceByEmployeeAndDate(employeeId: number, date: string): Promise<TemporaryAttendance[]>; // 查詢特定員工特定日期的考勤記錄
-  getTemporaryAttendanceByLineUserAndDate(lineUserId: string, date: string): Promise<TemporaryAttendance[]>; // 依 LINE 帳號查當天考勤（打卡時與員工查詢同時進行）
   getTemporaryAttendanceByEmployeeAndMonth(employeeId: number, year: number, month: number): Promise<TemporaryAttendance[]>;
   getTemporaryAttendanceByMonth(year: number, month: number): Promise<TemporaryAttendance[]>;
   upsertTemporaryAttendanceScan(input: AttendanceScanUpsertInput): Promise<AttendanceScanUpsertResult>;
@@ -623,24 +622,6 @@ export class DatabaseStorage implements IStorage {
    * employee row instead of waiting for the employee id. The caller must still
    * check the employee and keep only rows carrying that employee's id.
    */
-  async getTemporaryAttendanceByLineUserAndDate(lineUserId: string, date: string): Promise<TemporaryAttendance[]> {
-    const slashDate = normalizeDateToSlash(date);
-    const dashDate = normalizeDateToDash(date);
-    const boundEmployee = db
-      .select({ id: employees.id })
-      .from(employees)
-      .where(and(eq(employees.lineUserId, lineUserId), isNull(employees.deletedAt)));
-    return db
-      .select()
-      .from(temporaryAttendance)
-      .where(
-        and(
-          inArray(temporaryAttendance.employeeId, boundEmployee),
-          or(eq(temporaryAttendance.date, slashDate), eq(temporaryAttendance.date, dashDate))
-        )
-      );
-  }
-
   async getEmployeeByLineUserId(lineUserId: string): Promise<Employee | undefined> {
     const [employee] = await db
       .select()
