@@ -2,6 +2,8 @@
 // temporary services, with test employees only. Usage:
 //   ID_TOKEN=... node bench.mjs <old-url> <new-url> <work-dir> [--quick]
 // --quick skips the 15-minute wait (for a dry run; old round C is dropped).
+// --port: both URLs run the new version; the first uses the DB pooler's port 6543
+// (transaction mode), the second port 5432 (session mode). New flow on both.
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -11,6 +13,7 @@ import { median, percentile } from './lib.mjs';
 const [oldBase, newBase, workDir, flag] = process.argv.slice(2);
 if (!oldBase || !newBase || !workDir) throw new Error('usage: bench.mjs <old-url> <new-url> <work-dir> [--quick]');
 const quick = flag === '--quick';
+const portMode = flag === '--port';
 const fixtures = JSON.parse(fs.readFileSync(path.join(workDir, 'fixtures.json'), 'utf8'));
 const idToken = process.env.ID_TOKEN ?? '';
 const resultsPath = path.join(workDir, 'results.jsonl');
@@ -165,20 +168,20 @@ async function oldScan(f, cache) {
   };
 }
 
-async function newScan(f, cache) {
+async function newScan(f, cache, base = newBase, version = 'new') {
   const steps = {};
   const t0 = now();
-  const p = await loadPage(newBase, cache, f.cookie);
+  const p = await loadPage(base, cache, f.cookie);
   steps.page = p.readyMs;
-  const bg = backgroundCalls(newBase, f.cookie);
-  const ci = await req(newBase, '/api/line/clock-in', { method: 'POST', cookie: f.cookie, body: { clientTimestamp: new Date().toISOString() } });
+  const bg = backgroundCalls(base, f.cookie);
+  const ci = await req(base, '/api/line/clock-in', { method: 'POST', cookie: f.cookie, body: { clientTimestamp: new Date().toISOString() } });
   steps.clockIn = ci.ms;
   const total = Object.values(steps).reduce((a, b) => a + b, 0);
   await Promise.allSettled([bg, p.bg]);
   let data = {};
   try { data = JSON.parse(ci.text()); } catch {}
   return {
-    version: 'new', tag: f.tag, totalMs: total, steps, action: data.action ?? null, duplicate: data.duplicate === true,
+    version, tag: f.tag, totalMs: total, steps, action: data.action ?? null, duplicate: data.duplicate === true,
     serverTiming: ci.headers.get('server-timing'), statuses: { clockIn: ci.status, html: p.htmlStatus },
     revalidated: p.revalidated
   };
@@ -205,6 +208,45 @@ console.log(`rtt median: old ${rttOld.toFixed(1)} ms, new ${rttNew.toFixed(1)} m
 const oldPage = await firstVisit(oldBase);
 const newPage = await firstVisit(newBase);
 console.log(`first visit: old ${oldPage.firstVisitBytes} B in ${oldPage.assetCount} files (enc ${oldPage.sampleEncoding}), new ${newPage.firstVisitBytes} B in ${newPage.assetCount} files (enc ${newPage.sampleEncoding})`);
+
+function timingOf(st, name) {
+  const m = new RegExp(`(?:^|,)\\s*${name};dur=([0-9.]+)`).exec(st ?? '');
+  return m ? Number(m[1]) : null;
+}
+
+if (portMode) {
+  const half = Math.floor(fixtures.new.length / 2);
+  const txList = fixtures.new.slice(0, half);
+  const sessList = fixtures.new.slice(half);
+  const t0 = Date.now();
+  for (let i = 0; i < half; i++) {
+    record(await newScan(txList[i], oldPage.cache, oldBase, 'tx6543'), 'A');
+    record(await newScan(sessList[i], newPage.cache, newBase, 'session5432'), 'A');
+  }
+  const wait = t0 + 130_000 - Date.now();
+  if (wait > 0) { console.log(`waiting ${Math.ceil(wait / 1000)} s (repeat scans within 2 min are ignored)`); await sleep(wait); }
+  for (let i = 0; i < half; i++) {
+    record(await newScan(txList[i], oldPage.cache, oldBase, 'tx6543'), 'B');
+    record(await newScan(sessList[i], newPage.cache, newBase, 'session5432'), 'B');
+  }
+  const rows = fs.readFileSync(resultsPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const summary = { mode: 'port', rttTx: rttOld, rttSession: rttNew };
+  for (const v of ['tx6543', 'session5432']) {
+    const rs = rows.filter((r) => r.version === v);
+    const ok = rs.filter((r) => r.statuses.clockIn === 200);
+    const totals = ok.map((r) => r.totalMs);
+    const pick = (n) => ok.map((r) => timingOf(r.serverTiming, n)).filter((x) => x !== null);
+    summary[v] = {
+      runs: rs.length, ok: ok.length, median: median(totals), p90: percentile(totals, 90), min: Math.min(...totals), max: Math.max(...totals),
+      page: median(ok.map((r) => r.steps.page)), clockIn: median(ok.map((r) => r.steps.clockIn)),
+      serverRead: median(pick('read')), serverWrite: median(pick('write')), serverTotal: median(pick('total'))
+    };
+  }
+  fs.writeFileSync(path.join(workDir, 'summary.json'), JSON.stringify(summary, null, 2));
+  console.log('SUMMARY ' + JSON.stringify(summary));
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  process.exit(0);
+}
 
 const tA = Date.now();
 const oldList = fixtures.old;

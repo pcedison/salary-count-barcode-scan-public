@@ -4,7 +4,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const [livePath, workDir, newImage] = process.argv.slice(2);
+const [livePath, workDir, newImage, mode] = process.argv.slice(2);
+const portMode = mode === '--port';
 if (!livePath || !workDir || !newImage) throw new Error('usage: prepare.mjs <live.json> <work-dir> <new-image>');
 
 const LIVE_NAME = 'salary-scan-standby';
@@ -70,12 +71,29 @@ function buildSpec(name, image) {
   return spec;
 }
 
-const oldSpec = buildSpec('salary-scan-speedtest-old', container.image);
 const newSpec = buildSpec('salary-scan-speedtest', newImage);
-fs.writeFileSync(path.join(workDir, 'old.json'), JSON.stringify(oldSpec, null, 2), { mode: 0o600 });
 fs.writeFileSync(path.join(workDir, 'new.json'), JSON.stringify(newSpec, null, 2), { mode: 0o600 });
+if (portMode) {
+  // Same Supabase pooler host, same user, password and TLS settings; only the
+  // port changes from 6543 (transaction mode) to 5432 (session mode).
+  const u = new URL(db.value);
+  if (!u.hostname.endsWith('.pooler.supabase.com') || u.port !== '6543') {
+    throw new Error(`expected a Supabase pooler URL on port 6543 (host ends .pooler.supabase.com: ${u.hostname.endsWith('.pooler.supabase.com')}, port: ${u.port}); stopping`);
+  }
+  u.port = '5432';
+  const sessionUrl = u.toString();
+  const s = buildSpec('salary-scan-speedtest-s', newImage);
+  const c = s.spec.template.spec.containers[0];
+  c.env = c.env.map((e) => (e.name === 'DATABASE_URL' ? { name: 'DATABASE_URL', value: sessionUrl } : e));
+  fs.writeFileSync(path.join(workDir, 'session.json'), JSON.stringify(s, null, 2), { mode: 0o600 });
+  console.log('session-mode copy: same host, port 6543 -> 5432, URL options kept:', [...u.searchParams.keys()].join(',') || 'none');
+} else {
+  const oldSpec = buildSpec('salary-scan-speedtest-old', container.image);
+  fs.writeFileSync(path.join(workDir, 'old.json'), JSON.stringify(oldSpec, null, 2), { mode: 0o600 });
+}
 
 const secretRefs = env.filter((e) => e.valueFrom).map((e) => e.name);
+console.log('TLS certificate check:', byName.get('PGSSLREJECT_UNAUTHORIZED')?.value === 'false' ? 'off (same as live)' : 'on (same as live)');
 console.log('live image:', container.image.split('@')[0]);
 console.log('env vars:', env.length, 'secret refs:', secretRefs.join(',') || 'none');
-console.log('wrote old.json, new.json, dburl, remember_epoch');
+console.log(portMode ? 'wrote new.json, session.json, dburl, remember_epoch' : 'wrote old.json, new.json, dburl, remember_epoch');

@@ -51,8 +51,8 @@ const seedSql = `BEGIN;
 INSERT INTO employees (name, id_number, is_encrypted, department, position, active, employee_type, line_user_id, line_display_name, line_binding_date)
 VALUES
 ${employeeRows.join(',\n')};
-INSERT INTO user_sessions (sid, sess, expire) VALUES
-${sessionRows.join(',\n')};
+${sessionRows.length ? `INSERT INTO user_sessions (sid, sess, expire) VALUES
+${sessionRows.join(',\n')};` : ''}
 SELECT count(*) AS speedtest_employees FROM employees WHERE id_number LIKE '${ID_PREFIX}%';
 COMMIT;
 `;
@@ -63,7 +63,7 @@ const cleanupSql = `BEGIN;
 \\copy (SELECT * FROM employees WHERE id_number LIKE '${ID_PREFIX}%') TO 'backup_employees.csv' CSV HEADER
 DELETE FROM temporary_attendance WHERE employee_id IN (SELECT id FROM employees WHERE id_number LIKE '${ID_PREFIX}%');
 DELETE FROM employees WHERE id_number LIKE '${ID_PREFIX}%';
-DELETE FROM user_sessions WHERE sid IN (${sids});
+${sids ? `DELETE FROM user_sessions WHERE sid IN (${sids});` : ''}
 COMMIT;
 SELECT (SELECT count(*) FROM employees WHERE id_number LIKE '${ID_PREFIX}%') AS employees_left,
        (SELECT count(*) FROM user_sessions WHERE sid LIKE 'speedtest-%') AS sessions_left;

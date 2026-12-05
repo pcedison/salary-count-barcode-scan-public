@@ -4,12 +4,15 @@
 #   run.sh bench    time old vs new (about 17 minutes; --quick skips the long wait)
 #   run.sh logs     server-side latency from Cloud Run request logs
 #   run.sh cleanup  back up and delete test rows, delete both services and the test image
+# MODE=port: compare the new version on the DB pooler's port 6543 vs 5432 (no old copy)
 set -euo pipefail
 cmd=${1:?usage: run.sh setup|bench|diag|reset|logs|cleanup|finish}
 REGION=asia-east1
 LIVE=salary-scan-standby
 OLD=salary-scan-speedtest-old
 NEW=salary-scan-speedtest
+SESS=salary-scan-speedtest-s
+MODE=${MODE:-}
 WORK=$HOME/speedtest-work
 KEEP=$HOME/speedtest-results
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -35,19 +38,30 @@ setup)
   echo "building new version: $(git -C "$WORK/src" log --oneline -1)"
   gcloud builds submit "$WORK/src" --tag "$IMAGE" --quiet > "$WORK/build.log" 2>&1 || { tail -30 "$WORK/build.log"; exit 1; }
   echo "build ok"
-  node "$HERE/prepare.mjs" "$WORK/live.json" "$WORK" "$IMAGE"
-  gcloud run services replace "$WORK/old.json" --region "$REGION" --quiet > /dev/null
-  gcloud run services replace "$WORK/new.json" --region "$REGION" --quiet > /dev/null
-  echo "old copy: $(url_of $OLD)"
-  echo "new:      $(url_of $NEW)"
-  node "$HERE/seed.mjs" "$WORK" 5 10
+  if [ "$MODE" = port ]; then
+    node "$HERE/prepare.mjs" "$WORK/live.json" "$WORK" "$IMAGE" --port
+    gcloud run services replace "$WORK/new.json" --region "$REGION" --quiet > /dev/null
+    gcloud run services replace "$WORK/session.json" --region "$REGION" --quiet > /dev/null
+    echo "port 6543: $(url_of $NEW)"
+    echo "port 5432: $(url_of $SESS)"
+    node "$HERE/seed.mjs" "$WORK" 0 20
+  else
+    node "$HERE/prepare.mjs" "$WORK/live.json" "$WORK" "$IMAGE"
+    gcloud run services replace "$WORK/old.json" --region "$REGION" --quiet > /dev/null
+    gcloud run services replace "$WORK/new.json" --region "$REGION" --quiet > /dev/null
+    echo "old copy: $(url_of $OLD)"
+    echo "new:      $(url_of $NEW)"
+    node "$HERE/seed.mjs" "$WORK" 5 10
+  fi
   psql "$(cat "$WORK/dburl")" -v ON_ERROR_STOP=1 -q -f "$WORK/seed.sql"
   date -u +%Y-%m-%dT%H:%M:%SZ > "$WORK/started_at"
   echo "SETUP DONE"
   ;;
 bench)
   # token and URLs first, then optional DELAY seconds (e.g. to let the old copy's rate limit reset)
-  tok=$(gcloud auth print-identity-token); old_url=$(url_of $OLD); new_url=$(url_of $NEW)
+  tok=$(gcloud auth print-identity-token)
+  if [ "$MODE" = port ]; then old_url=$(url_of $NEW); new_url=$(url_of $SESS); flag=--port
+  else old_url=$(url_of $OLD); new_url=$(url_of $NEW); flag=${2:-}; fi
   for u in "$old_url" "$new_url"; do
     code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $tok" "$u/live")
     [ "$code" = 200 ] || { echo "preflight: $u/live returned $code (sign-in token not accepted); stopping"; exit 1; }
@@ -55,7 +69,7 @@ bench)
   echo "preflight ok"
   if [ -n "${DELAY:-}" ]; then echo "starting in $DELAY s"; sleep "$DELAY"; fi
   date -u
-  ID_TOKEN=$tok node "$HERE/bench.mjs" "$old_url" "$new_url" "$WORK" ${2:-} 2>&1 | tee "$WORK/bench.log"
+  ID_TOKEN=$tok node "$HERE/bench.mjs" "$old_url" "$new_url" "$WORK" $flag 2>&1 | tee "$WORK/bench.log"
   cp "$WORK/results.jsonl" "$WORK/summary.json" "$WORK/bench.log" "$KEEP/"
   echo "BENCH DONE"
   ;;
@@ -83,7 +97,7 @@ reset)
   ;;
 logs)
   since=$(cat "$WORK/started_at")
-  for s in $OLD $NEW; do
+  for s in $OLD $NEW $SESS; do
     gcloud logging read "resource.type=cloud_run_revision AND resource.labels.service_name=$s AND timestamp>=\"$since\" AND httpRequest.requestUrl:\"/\"" --format=json --limit=5000 > "$WORK/logs-$s.json"
   done
   node "$HERE/logs.mjs" "$WORK/logs-$OLD.json" "$WORK/logs-$NEW.json" | tee "$KEEP/server-latency.txt"
@@ -101,7 +115,9 @@ cleanup)
   psql "$(cat dburl)" -v ON_ERROR_STOP=1 -c "DELETE FROM oauth_states WHERE created_at >= '$since' AND expires_at < now()"
   psql "$(cat dburl)" -v ON_ERROR_STOP=1 -f cleanup.sql
   mv backup_attendance.csv backup_employees.csv "$KEEP/" 2>/dev/null || true
-  for s in $OLD $NEW; do gcloud run services delete "$s" --region "$REGION" --quiet || true; done
+  for s in $OLD $NEW $SESS; do
+    gcloud run services describe "$s" --region "$REGION" --format='value(metadata.name)' > /dev/null 2>&1 && gcloud run services delete "$s" --region "$REGION" --quiet
+  done
   gcloud artifacts docker images delete "$(new_image)" --delete-tags --quiet > /dev/null 2>&1 || echo "(test image already gone)"
   rm -rf "$WORK"
   echo "remaining services: $(gcloud run services list --region "$REGION" --format='value(metadata.name)' | tr '\n' ' ')"
@@ -109,7 +125,7 @@ cleanup)
   ;;
 finish)
   # after cleanup: make sure both temporary services and the test image are gone, and no test rows are left
-  for s in $OLD $NEW; do
+  for s in $OLD $NEW $SESS; do
     if gcloud run services describe "$s" --region "$REGION" --format='value(metadata.name)' > /dev/null 2>&1; then
       img=$(gcloud run services describe "$s" --region "$REGION" --format='value(spec.template.spec.containers[0].image)')
       gcloud run services delete "$s" --region "$REGION" --quiet
