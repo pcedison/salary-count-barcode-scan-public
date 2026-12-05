@@ -16,6 +16,6 @@ for(const r of rows){
 gcloud run services describe "$LIVE" --region "$REGION" --format=json > "$tmp/live.json"
 node -e 'const s=require(process.argv[1]);process.stdout.write(s.spec.template.spec.containers[0].env.find(x=>x.name==="DATABASE_URL").value)' "$tmp/live.json" > "$tmp/dburl"
 echo "== rows for employee $EMP on $DAY"
-psql "$(cat "$tmp/dburl")" -At -F ' | ' -c "SELECT * FROM temporary_attendance WHERE employee_id=$EMP AND date='$DAY' ORDER BY id" 2>&1 | sed 's/U[0-9a-f]\{32\}/U…/g'
+psql "$(cat "$tmp/dburl")" -At -F ' | ' -c "SELECT * FROM temporary_attendance WHERE employee_id=$EMP AND date::text LIKE '%$DAY%' ORDER BY id" 2>&1 | sed 's/U[0-9a-f]\{32\}/U…/g'
 psql "$(cat "$tmp/dburl")" -At -c "SELECT column_name FROM information_schema.columns WHERE table_name='temporary_attendance' ORDER BY ordinal_position" | paste -sd' '
 echo INSPECT-DONE
