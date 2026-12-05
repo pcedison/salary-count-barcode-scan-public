@@ -29,7 +29,7 @@ build)
 stage)
   desc; IMAGE=$(cat "$WORK/image"); sha=${IMAGE##*speed-}
   echo "$SVC-speed-$sha" > "$WORK/newrev"
-  node "$(dirname "$0")/prepare.mjs" "$WORK/live.json" "$WORK/stage.json" "$IMAGE" "$(cat "$WORK/newrev")"
+  node "$(dirname "$0")/prepare.mjs" "$WORK/live.json" "$WORK/stage.json" "$IMAGE" "$(cat "$WORK/newrev")" "${TAG:-speed}"
   node -e 'const s=require(process.argv[1]);const t=s.spec.traffic.find(x=>x.percent>0);require("fs").writeFileSync(process.argv[2],t.revisionName)' "$WORK/live.json" "$WORK/previous"
   gcloud run services replace "$WORK/stage.json" --region $REGION --quiet 2>&1 | grep -v -i "env\|secret" | tail -6
   rm -f "$WORK/stage.json"
