@@ -103,8 +103,9 @@ export default function ClockInPage() {
     (async () => {
       try {
         // 0. 這支手機已記住（90 天內登入過 LINE）：不用登入、不用按鈕，直接打卡。
-        //    沒記住、沒綁定或失敗時回到原本流程，不影響原有打卡。
-        if (!LIFF_ID && hasRememberHint()) {
+        //    有 LIFF 時也先走這條，省掉下載 LIFF SDK、初始化和向 LINE 驗證的往返。
+        //    沒記住、沒綁定或失敗時回到原本流程（LIFF 或 LINE 登入），不影響原有打卡。
+        if (hasRememberHint()) {
           const quick = await tryRememberedClockIn(scannedAt);
           if (quick) {
             if (quick.serverTotalMs !== undefined && quick.sentMs !== undefined && quick.doneMs !== undefined) {
