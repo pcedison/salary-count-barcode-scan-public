@@ -58,7 +58,20 @@ setup)
   echo "SETUP DONE"
   ;;
 bench)
-  # token and URLs first, then optional DELAY seconds (e.g. to let the old copy's rate limit reset)
+  # token and URLs first, then optional DELAY seconds (e.g. to let the old copy's rate limit redeploy)
+  # rebuild from BRANCH and update only the port-5432 test service (port 6543 one stays as the baseline)
+  : "${BRANCH:?set BRANCH}"
+  IMAGE="$(new_image)-p"
+  rm -rf "$WORK/src"
+  git clone -q -b "$BRANCH" --depth 1 "$REPO_URL" "$WORK/src"
+  echo "building: $(git -C "$WORK/src" log --oneline -1)"
+  gcloud builds submit "$WORK/src" --tag "$IMAGE" --quiet > "$WORK/build.log" 2>&1 || { tail -30 "$WORK/build.log"; exit 1; }
+  node -e 'const fs=require("fs");const p=process.argv[1];const s=JSON.parse(fs.readFileSync(p,"utf8"));if(s.metadata.name!=="salary-scan-speedtest-s")throw new Error("wrong service");s.spec.template.spec.containers[0].image=process.argv[2];fs.writeFileSync(p,JSON.stringify(s,null,2))' "$WORK/session.json" "$IMAGE"
+  gcloud run services replace "$WORK/session.json" --region "$REGION" --quiet > /dev/null
+  echo "port 5432 now runs $BRANCH: $(url_of $SESS)"
+  echo "REDEPLOY DONE"
+  ;;
+reset)
   tok=$(gcloud auth print-identity-token)
   if [ "$MODE" = port ]; then old_url=$(url_of $NEW); new_url=$(url_of $SESS); flag=--port
   else old_url=$(url_of $OLD); new_url=$(url_of $NEW); flag=${2:-}; fi
@@ -119,6 +132,7 @@ cleanup)
     gcloud run services describe "$s" --region "$REGION" --format='value(metadata.name)' > /dev/null 2>&1 && gcloud run services delete "$s" --region "$REGION" --quiet
   done
   gcloud artifacts docker images delete "$(new_image)" --delete-tags --quiet > /dev/null 2>&1 || echo "(test image already gone)"
+  gcloud artifacts docker images delete "$(new_image)-p" --delete-tags --quiet > /dev/null 2>&1 || true
   rm -rf "$WORK"
   echo "remaining services: $(gcloud run services list --region "$REGION" --format='value(metadata.name)' | tr '\n' ' ')"
   echo "CLEANUP DONE"
