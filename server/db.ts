@@ -53,4 +53,26 @@ const postgresOptions = {
 };
 
 export const sql = postgres(databaseUrl, postgresOptions);
-export const db = drizzle(sql, { schema });
+
+/**
+ * Drizzle sends every query through sql.unsafe(), which postgres-js leaves
+ * unprepared. An unprepared query with parameters costs two round trips to the
+ * database (describe, then execute), about 40 ms each from Cloud Run in Taiwan
+ * to Supabase in Tokyo. Where the connection allows prepared statements (not the
+ * Supabase transaction pooler on port 6543), prepare them: postgres-js keeps
+ * them per connection, so a repeated query costs one round trip.
+ */
+export function withPreparedStatements(client: postgres.Sql): postgres.Sql {
+  return new Proxy(client, {
+    get(target, prop, receiver) {
+      if (prop !== 'unsafe') return Reflect.get(target, prop, receiver);
+      return (query: string, args?: unknown, options?: Record<string, unknown>) =>
+        Array.isArray(args)
+          ? target.unsafe(query, args as never[], { prepare: true, ...(options ?? {}) })
+          : target.unsafe(query, [], { prepare: true, ...((args as Record<string, unknown>) ?? {}) });
+    }
+  });
+}
+
+const preparedStatementsAllowed = !('prepare' in postgresOptions);
+export const db = drizzle(preparedStatementsAllowed ? withPreparedStatements(sql) : sql, { schema });
