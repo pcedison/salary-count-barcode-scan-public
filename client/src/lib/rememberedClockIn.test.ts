@@ -12,7 +12,7 @@ describe('tryRememberedClockIn', () => {
     expect(result).toMatchObject({ action: 'clock-in', employeeName: '王小明', clockTime: '08:01', duplicate: false });
     const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe('/api/line/clock-in');
-    expect(JSON.parse(String(init.body))).toEqual({ clientTimestamp: '2026-12-02T00:01:00.000Z' });
+    expect(JSON.parse(String(init.body))).toEqual({ clientTimestamp: '2026-12-02T00:01:00.000Z', trigger: 'auto' });
   });
 
   it.each([401, 403, 404, 429, 500, 503])('falls back to the LINE login flow on %i', async (status) => {

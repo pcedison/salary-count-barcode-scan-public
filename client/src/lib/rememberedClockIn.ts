@@ -24,7 +24,8 @@ export function hasRememberHint(cookieString: string = typeof document === 'unde
 
 export async function tryRememberedClockIn(
   clientTimestamp: string,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  trigger: 'auto' | 'button' = 'auto'
 ): Promise<RememberedClockInResult | null> {
   const now = () => (typeof performance === 'undefined' ? Date.now() : performance.now());
   try {
@@ -32,7 +33,7 @@ export async function tryRememberedClockIn(
     const res = await fetchImpl('/api/line/clock-in', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ clientTimestamp }),
+      body: JSON.stringify({ clientTimestamp, trigger }),
       credentials: 'include'
     });
     if (!res.ok) return null;

@@ -57,6 +57,12 @@ export function registerLineClockInRoutes(app: Express): void {
       }
       const employee = outcome.employee;
       const attendance = outcome.attendance;
+      const trigger = req.body?.trigger === 'auto' || req.body?.trigger === 'button' ? req.body.trigger : 'unknown';
+      // One line per clock-in, so a record nobody remembers making can be traced
+      // to the page that sent it (auto on open, or a button press).
+      log.info(
+        `LINE clock-in recorded ${JSON.stringify({ employeeId: employee.id, result: outcome.kind, time, trigger, remembered })}`
+      );
 
       // A second scan within a couple of minutes is almost always the same
       // person scanning twice (or the page reloading), not a real clock-out

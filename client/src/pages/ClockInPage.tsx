@@ -6,6 +6,7 @@ import { Loader2, CheckCircle2, XCircle, LogIn, UserCheck } from 'lucide-react';
 import { apiRequest } from '@/lib/queryClient';
 import { hasRememberHint, tryRememberedClockIn } from '@/lib/rememberedClockIn';
 import { collectClockInTiming, parseServerTotal, sendClockInTiming } from '@/lib/clockInTiming';
+import { canAutoClockIn, markAutoClockInUsed } from '@/lib/autoClockInGuard';
 
 type PageState =
   | 'loading'
@@ -14,6 +15,7 @@ type PageState =
   | 'bind'
   | 'pending'
   | 'ready'
+  | 'confirm'
   | 'clocking'
   | 'success'
   | 'error';
@@ -44,10 +46,10 @@ export default function ClockInPage() {
 
   // 共用打卡邏輯（LIFF 自動觸發與手動按鈕都走這裡）
   // clientTimestamp：掃碼當下由前端捕捉，減少 API 往返造成的記錄延遲
-  const performClockIn = useCallback(async (userId: string, clientTimestamp?: string) => {
+  const performClockIn = useCallback(async (userId: string, clientTimestamp?: string, trigger: 'auto' | 'button' = 'button') => {
     setState('clocking');
     try {
-      const body: Record<string, string> = { lineUserId: userId };
+      const body: Record<string, string> = { lineUserId: userId, trigger };
       if (clientTimestamp) body.clientTimestamp = clientTimestamp;
       const sentMs = performance.now();
       const res = await apiRequest('POST', '/api/line/clock-in', body);
@@ -97,16 +99,24 @@ export default function ClockInPage() {
     return () => window.removeEventListener('pageshow', handlePageShow);
   }, []);
 
-  useEffect(() => {
+  // allowAuto：這次可以不按按鈕直接打卡嗎（見 autoClockInGuard）。
+  // 員工按了「打卡」按鈕再跑一次時是 true，trigger 記為 button。
+  const runClockInFlow = useCallback(async (allowAuto: boolean, trigger: 'auto' | 'button') => {
     // 掃碼當下的時間，給「記住這支手機」的直接打卡用
     const scannedAt = new Date().toISOString();
-    (async () => {
+    {
       try {
         // 0. 這支手機已記住（90 天內登入過 LINE）：不用登入、不用按鈕，直接打卡。
         //    有 LIFF 時也先走這條，省掉下載 LIFF SDK、初始化和向 LINE 驗證的往返。
         //    沒記住、沒綁定或失敗時回到原本流程（LIFF 或 LINE 登入），不影響原有打卡。
+        //    重新整理或恢復的舊視窗（allowAuto=false）只顯示打卡按鈕。
         if (hasRememberHint()) {
-          const quick = await tryRememberedClockIn(scannedAt);
+          if (!allowAuto) {
+            setState('confirm');
+            return;
+          }
+          markAutoClockInUsed();
+          const quick = await tryRememberedClockIn(scannedAt, fetch, trigger);
           if (quick) {
             if (quick.serverTotalMs !== undefined && quick.sentMs !== undefined && quick.doneMs !== undefined) {
               sendClockInTiming(collectClockInTiming({
@@ -170,11 +180,12 @@ export default function ClockInPage() {
                 // liff-auth 已包含 bindingStatus，不需要再發第 2 個請求
                 if (authData.bindingStatus === 'bound') {
                   setEmployeeName(authData.employeeName ?? '');
-                  if (liff.isInClient()) {
+                  if (liff.isInClient() && allowAuto) {
                     // 在 LINE app 內掃碼開啟 → 直接自動打卡
-                    await performClockIn(temp.lineUserId, capturedAt);
+                    markAutoClockInUsed();
+                    await performClockIn(temp.lineUserId, capturedAt, trigger);
                   } else {
-                    // 在外部瀏覽器開啟 LIFF → 顯示打卡按鈕（測試用）
+                    // 外部瀏覽器，或重新整理／恢復的舊視窗 → 顯示打卡按鈕
                     setState('ready');
                   }
                 } else if (authData.bindingStatus === 'pending') {
@@ -215,8 +226,21 @@ export default function ClockInPage() {
       } catch {
         setState('login');
       }
-    })();
+    }
   }, [performClockIn]);
+
+  useEffect(() => {
+    if (canAutoClockIn()) {
+      void runClockInFlow(true, 'auto');
+    } else {
+      setState('confirm');
+    }
+  }, [runClockInFlow]);
+
+  const handleConfirmClockIn = useCallback(() => {
+    setState('loading');
+    void runClockInFlow(true, 'button');
+  }, [runClockInFlow]);
 
   const handleBind = useCallback(async () => {
     if (!lineData || !idNumber.trim()) return;
@@ -364,6 +388,22 @@ export default function ClockInPage() {
                 onClick={handleClockIn}
               >
                 確認打卡
+              </Button>
+              <p className="text-xs text-gray-400 text-center">
+                系統將自動判斷上班或下班打卡
+              </p>
+            </div>
+          )}
+
+          {/* 重新整理或恢復的舊視窗：不自動打卡，由員工自己按 */}
+          {state === 'confirm' && (
+            <div className="flex flex-col gap-4 py-2">
+              <p className="text-gray-600 text-sm text-center">要打卡請按下方按鈕</p>
+              <Button
+                className="w-full bg-[#06C755] hover:bg-[#05b34d] text-white h-14 text-lg"
+                onClick={handleConfirmClockIn}
+              >
+                打卡
               </Button>
               <p className="text-xs text-gray-400 text-center">
                 系統將自動判斷上班或下班打卡
