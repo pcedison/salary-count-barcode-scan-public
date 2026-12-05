@@ -47,8 +47,24 @@ function buildSslConfig(url: string): boolean | { rejectUnauthorized: boolean } 
   }
 }
 
+/**
+ * DATABASE_POOL_MAX caps the connections one server instance keeps (postgres-js
+ * default 10). A clock-in is one statement; with fewer connections each one is
+ * reused more often, so it is more likely to be open already and to hold the
+ * prepared statement, instead of paying a new TLS connection (several round
+ * trips to Tokyo) or a first-time prepare. Unset keeps the default.
+ */
+export function resolvePoolMax(value = process.env.DATABASE_POOL_MAX): number | undefined {
+  if (!value) return undefined;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 50 ? parsed : undefined;
+}
+
+const poolMax = resolvePoolMax();
+
 const postgresOptions = {
   ssl: buildSslConfig(databaseUrl),
+  ...(poolMax ? { max: poolMax } : {}),
   ...(shouldDisablePreparedStatements(databaseUrl) ? { prepare: false as const } : {}),
 };
 

@@ -117,7 +117,26 @@ function Router() {
   );
 }
 
+/**
+ * The LINE clock-in page needs neither the administrator session nor the app
+ * settings. Rendering it on its own skips both requests (each a session-store
+ * and database round trip to Tokyo) while the employee waits for the clock-in.
+ */
+export function isStandaloneClockInPath(pathname: string): boolean {
+  return pathname === "/clock-in" || pathname === "/clock-in/";
+}
+
 function App() {
+  if (typeof window !== "undefined" && isStandaloneClockInPath(window.location.pathname)) {
+    return (
+      <QueryClientProvider client={queryClient}>
+        <Suspense fallback={<LoadingFallback fullScreen />}>
+          <ClockInPage />
+        </Suspense>
+        <Toaster />
+      </QueryClientProvider>
+    );
+  }
   return (
     <QueryClientProvider client={queryClient}>
       <AdminProvider>

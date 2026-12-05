@@ -168,7 +168,8 @@ export function forgetLineUser(res: Response): void {
  * Paths a remembered phone uses on every scan. With a valid remember cookie
  * they skip the session store entirely: no read, and no rolling-cookie write.
  */
-const REMEMBERED_FAST_PATHS = new Set(['/api/line/clock-in']);
+// '/clock-in' is the page itself: its HTML never reads the session.
+const REMEMBERED_FAST_PATHS = new Set(['/api/line/clock-in', '/clock-in', '/clock-in/']);
 
 export function isRememberedLineFastPath(req: Request): boolean {
   if (!REMEMBERED_FAST_PATHS.has(req.path)) return false;
