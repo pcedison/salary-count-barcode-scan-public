@@ -58,20 +58,7 @@ setup)
   echo "SETUP DONE"
   ;;
 bench)
-  # token and URLs first, then optional DELAY seconds (e.g. to let the old copy's rate limit redeploy)
-  # rebuild from BRANCH and update only the port-5432 test service (port 6543 one stays as the baseline)
-  : "${BRANCH:?set BRANCH}"
-  IMAGE="$(new_image)-p"
-  rm -rf "$WORK/src"
-  git clone -q -b "$BRANCH" --depth 1 "$REPO_URL" "$WORK/src"
-  echo "building: $(git -C "$WORK/src" log --oneline -1)"
-  gcloud builds submit "$WORK/src" --tag "$IMAGE" --quiet > "$WORK/build.log" 2>&1 || { tail -30 "$WORK/build.log"; exit 1; }
-  node -e 'const fs=require("fs");const p=process.argv[1];const s=JSON.parse(fs.readFileSync(p,"utf8"));if(s.metadata.name!=="salary-scan-speedtest-s")throw new Error("wrong service");s.spec.template.spec.containers[0].image=process.argv[2];fs.writeFileSync(p,JSON.stringify(s,null,2))' "$WORK/session.json" "$IMAGE"
-  gcloud run services replace "$WORK/session.json" --region "$REGION" --quiet > /dev/null
-  echo "port 5432 now runs $BRANCH: $(url_of $SESS)"
-  echo "REDEPLOY DONE"
-  ;;
-reset)
+  # token and URLs first, then optional DELAY seconds (e.g. to let the old copy's rate limit reset)
   tok=$(gcloud auth print-identity-token)
   if [ "$MODE" = port ]; then old_url=$(url_of $NEW); new_url=$(url_of $SESS); flag=--port
   else old_url=$(url_of $OLD); new_url=$(url_of $NEW); flag=${2:-}; fi
@@ -97,6 +84,19 @@ diag)
     curl -s -o /dev/null -H 'Accept-Encoding: br, gzip' -H "Authorization: Bearer $T" -w 'curl %{http_code} %{time_total}s %{size_download}B http%{http_version} %{remote_ip}\n' "$U$F"
   done
   echo "DIAG DONE"
+  ;;
+redeploy)
+  # rebuild from BRANCH and update only the port-5432 test service (port 6543 one stays as the baseline)
+  : "${BRANCH:?set BRANCH}"
+  IMAGE="$(new_image)-p"
+  rm -rf "$WORK/src"
+  git clone -q -b "$BRANCH" --depth 1 "$REPO_URL" "$WORK/src"
+  echo "building: $(git -C "$WORK/src" log --oneline -1)"
+  gcloud builds submit "$WORK/src" --tag "$IMAGE" --quiet > "$WORK/build.log" 2>&1 || { tail -30 "$WORK/build.log"; exit 1; }
+  node -e 'const fs=require("fs");const p=process.argv[1];const s=JSON.parse(fs.readFileSync(p,"utf8"));if(s.metadata.name!=="salary-scan-speedtest-s")throw new Error("wrong service");s.spec.template.spec.containers[0].image=process.argv[2];fs.writeFileSync(p,JSON.stringify(s,null,2))' "$WORK/session.json" "$IMAGE"
+  gcloud run services replace "$WORK/session.json" --region "$REGION" --quiet > /dev/null
+  echo "port 5432 now runs $BRANCH: $(url_of $SESS)"
+  echo "REDEPLOY DONE"
   ;;
 reset)
   # back up, then delete the test employees' attendance rows from earlier runs (test rows only)
